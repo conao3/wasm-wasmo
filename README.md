@@ -26,6 +26,8 @@ wasmo is an AWS mock that keeps state and lives **inside your test process**. It
 
 You don't need Docker, open ports, or a sidecar process. Write a value to DynamoDB and the next `GetItem` returns it; put an object in S3 and `ListObjects` shows it. Each `Mock` owns an isolated WebAssembly instance, so parallel tests don't share state.
 
+The name `wasmo` combines `wasm` and `mock`.
+
 ```go
 m, _ := wasmo.New(ctx)
 defer m.Close(ctx)
