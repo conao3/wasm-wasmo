@@ -61,7 +61,7 @@ jobs:
         run: make test-go
 
       - if: matrix.adapter == 'js'
-        uses: actions/setup-node@v7.1.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: 22
           cache: npm
@@ -99,7 +99,7 @@ jobs:
           make test-python
 
       - if: matrix.adapter == 'ruby'
-        uses: ruby/setup-ruby@v1.345.0
+        uses: ruby/setup-ruby@v1.348.0
         with:
           working-directory: ruby
           ruby-version: "3.3"
