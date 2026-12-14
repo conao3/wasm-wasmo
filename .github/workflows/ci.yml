@@ -99,7 +99,7 @@ jobs:
           make test-python
 
       - if: matrix.adapter == 'ruby'
-        uses: ruby/setup-ruby@v1.348.0
+        uses: ruby/setup-ruby@v1.349.0
         with:
           working-directory: ruby
           ruby-version: "3.3"

@@ -235,7 +235,7 @@ jobs:
         with:
           name: dist
           path: dist
-      - uses: ruby/setup-ruby@v1.348.0
+      - uses: ruby/setup-ruby@v1.349.0
         with:
           ruby-version: "3.3"
       - uses: rubygems/configure-rubygems-credentials@v2.2.0
