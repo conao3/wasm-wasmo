@@ -29,8 +29,8 @@ pub fn common_prefix<'a>(key: &'a str, prefix: &str, delimiter: &str) -> Option<
 }
 
 /// Cuts one page from `items`, sorted by key and already positioned after
-/// the marker. Keys sharing a delimited prefix count once; a group equal to
-/// `after` was returned on the previous page and is skipped.
+/// the marker. Keys sharing a delimited prefix count once; a group must
+/// itself sort after the marker even if one of its keys does.
 pub fn page<'a, T>(
     items: impl IntoIterator<Item = (&'a str, T)>,
     prefix: &str,
@@ -50,7 +50,7 @@ pub fn page<'a, T>(
         }
         let group = common_prefix(key, prefix, delimiter);
         if let Some(g) = group
-            && (g == after || out.prefixes.last().is_some_and(|p| p == g))
+            && (g <= after || out.prefixes.last().is_some_and(|p| p == g))
         {
             continue;
         }
@@ -143,6 +143,16 @@ mod tests {
         let empty = run("", "", "", 0);
         assert_eq!(empty.count(), 0);
         assert!(!empty.truncated);
+    }
+
+    #[test]
+    fn start_after_inside_a_group_does_not_repeat_it() {
+        let p = run("", "/", "photos/2024/feb.jpg", 1);
+        assert_eq!(p.prefixes, vec!["videos/"]);
+        assert!(p.truncated);
+        let p = run("", "/", "videos/", 1);
+        assert_eq!(p.entries, vec!["z"]);
+        assert!(!p.truncated);
     }
 
     #[test]

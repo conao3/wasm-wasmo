@@ -369,9 +369,11 @@ fn require_lock(bucket: &Bucket) -> Result<(), AwsError> {
     }
 }
 
-fn put_object(bucket: &mut Bucket, ctx: &mut Ctx<'_>, input: &Value) -> OpResult {
-    let key = input.require_str("Key")?;
-    let current = bucket.current(key);
+pub(super) fn check_write_conditions(
+    current: Option<&Object>,
+    key: &str,
+    input: &Value,
+) -> Result<(), AwsError> {
     if let Some(m) = input.str_field("IfNoneMatch")
         && current.is_some_and(|c| etag_matches(m, &c.etag))
     {
@@ -383,6 +385,12 @@ fn put_object(bucket: &mut Bucket, ctx: &mut Ctx<'_>, input: &Value) -> OpResult
             return Err(precondition_failed("If-Match"));
         }
     }
+    Ok(())
+}
+
+fn put_object(bucket: &mut Bucket, ctx: &mut Ctx<'_>, input: &Value) -> OpResult {
+    let key = input.require_str("Key")?;
+    check_write_conditions(bucket.current(key), key, input)?;
     let data = body(input);
     let checksum =
         verify_upload(input, &data)?.unwrap_or_else(|| Checksum::of(Algorithm::Crc64Nvme, &data));

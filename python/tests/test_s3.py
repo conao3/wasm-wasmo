@@ -119,3 +119,25 @@ def test_presigned_get_with_the_default_signature(aws):
     res = aws.fetch(url)
     assert res.status == 200
     assert res.body == b"sigv2 body"
+
+
+def test_conditional_multipart_completion(aws):
+    s3 = boto3.client("s3")
+    target = {"Bucket": "conditional", "Key": "report"}
+    s3.create_bucket(Bucket=target["Bucket"])
+    original = s3.put_object(**target, Body=b"original")
+    upload = s3.create_multipart_upload(**target)
+    part = s3.upload_part(**target, UploadId=upload["UploadId"], PartNumber=1, Body=b"new")
+    completion = {
+        **target,
+        "UploadId": upload["UploadId"],
+        "MultipartUpload": {"Parts": [{"PartNumber": 1, "ETag": part["ETag"]}]},
+    }
+    with pytest.raises(s3.exceptions.ClientError) as failed:
+        s3.complete_multipart_upload(**completion, IfNoneMatch="*")
+    assert failed.value.response["Error"]["Code"] == "PreconditionFailed"
+    assert failed.value.response["ResponseMetadata"]["HTTPStatusCode"] == 412
+    assert s3.get_object(**target)["Body"].read() == b"original"
+
+    s3.complete_multipart_upload(**completion, IfMatch=original["ETag"])
+    assert s3.get_object(**target)["Body"].read() == b"new"

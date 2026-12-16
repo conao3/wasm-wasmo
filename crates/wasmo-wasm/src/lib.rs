@@ -1,4 +1,6 @@
 use std::cell::RefCell;
+use std::mem::MaybeUninit;
+use std::ptr;
 
 use wasmo_core::Emulator;
 use wasmo_core::env::Env;
@@ -41,18 +43,23 @@ thread_local! {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn wasmo_alloc(len: usize) -> *mut u8 {
-    let mut buf = Vec::<u8>::with_capacity(len);
-    let ptr = buf.as_mut_ptr();
-    std::mem::forget(buf);
-    ptr
+    Box::into_raw(Box::<[u8]>::new_uninit_slice(len)).cast::<u8>()
 }
 
 /// # Safety
 ///
-/// `ptr` and `len` must come from `wasmo_alloc` or from a `wasmo_handle` result.
+/// `ptr` and `len` must describe a still-owned buffer returned by
+/// `wasmo_alloc`, `wasmo_handle`, or `wasmo_complete`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wasmo_free(ptr: *mut u8, len: usize) {
-    unsafe { drop(Vec::from_raw_parts(ptr, 0, len)) }
+    // A host may free an allocation without writing to it first.
+    let raw = ptr::slice_from_raw_parts_mut(ptr.cast::<MaybeUninit<u8>>(), len);
+    unsafe { drop(Box::from_raw(raw)) }
+}
+
+unsafe fn take_input(ptr: *mut u8, len: usize) -> Vec<u8> {
+    let raw = ptr::slice_from_raw_parts_mut(ptr, len);
+    unsafe { Box::from_raw(raw) }.into_vec()
 }
 
 /// Takes ownership of both input buffers (allocated with `wasmo_alloc`) and
@@ -62,7 +69,8 @@ pub unsafe extern "C" fn wasmo_free(ptr: *mut u8, len: usize) {
 ///
 /// # Safety
 ///
-/// Both buffers must come from `wasmo_alloc` with exactly these lengths.
+/// Both buffers must be distinct allocations from `wasmo_alloc` with exactly
+/// these lengths, and every byte must have been initialized by the host.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wasmo_handle(
     meta_ptr: *mut u8,
@@ -70,8 +78,8 @@ pub unsafe extern "C" fn wasmo_handle(
     body_ptr: *mut u8,
     body_len: usize,
 ) -> u64 {
-    let meta_bytes = unsafe { Vec::from_raw_parts(meta_ptr, meta_len, meta_len) };
-    let body = unsafe { Vec::from_raw_parts(body_ptr, body_len, body_len) };
+    let meta_bytes = unsafe { take_input(meta_ptr, meta_len) };
+    let body = unsafe { take_input(body_ptr, body_len) };
     let res = match serde_json::from_slice::<RequestMeta>(&meta_bytes) {
         Ok(meta) => {
             let req = Request::from_meta(meta, body);
@@ -90,7 +98,8 @@ pub unsafe extern "C" fn wasmo_handle(
 ///
 /// # Safety
 ///
-/// Both buffers must come from `wasmo_alloc` with exactly these lengths.
+/// Both buffers must be distinct allocations from `wasmo_alloc` with exactly
+/// these lengths, and every byte must have been initialized by the host.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wasmo_complete(
     meta_ptr: *mut u8,
@@ -98,18 +107,17 @@ pub unsafe extern "C" fn wasmo_complete(
     payload_ptr: *mut u8,
     payload_len: usize,
 ) -> u64 {
-    let meta = unsafe { Vec::from_raw_parts(meta_ptr, meta_len, meta_len) };
-    let payload = unsafe { Vec::from_raw_parts(payload_ptr, payload_len, payload_len) };
+    let meta = unsafe { take_input(meta_ptr, meta_len) };
+    let payload = unsafe { take_input(payload_ptr, payload_len) };
     match EMULATOR.with_borrow_mut(|emu| emu.complete(&meta, payload)) {
         Some(res) => pack(res.encode_frame()),
         None => 0,
     }
 }
 
-fn pack(mut frame: Vec<u8>) -> u64 {
-    frame.shrink_to_fit();
+fn pack(frame: Vec<u8>) -> u64 {
+    let frame = frame.into_boxed_slice();
     let len = frame.len();
-    let ptr = frame.as_mut_ptr();
-    std::mem::forget(frame);
+    let ptr = Box::into_raw(frame).cast::<u8>();
     ((ptr as u64) << 32) | len as u64
 }

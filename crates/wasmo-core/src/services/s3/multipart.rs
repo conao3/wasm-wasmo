@@ -2,7 +2,7 @@ use serde_json::{Map, Value, json};
 
 use super::bucket::acl_from;
 use super::checksum::{Algorithm, Checksum, composite, md5_hex, multipart_etag};
-use super::object::{body, parse_range, source_object, verify_upload};
+use super::object::{body, check_write_conditions, parse_range, source_object, verify_upload};
 use super::state::{Object, Part, PartInfo, Upload, attrs_from, tags_from_header};
 use super::{Buckets, bucket_mut, err, no_such_upload, now_secs, put, with};
 use crate::codec::AwsError;
@@ -83,7 +83,13 @@ fn complete(buckets: &mut Buckets, ctx: &mut Ctx<'_>, input: &Value) -> OpResult
             "The XML you provided was not well-formed or did not validate against our published schema",
         ));
     }
-    let upload = upload_mut(buckets, input)?;
+    let bucket = bucket_mut(buckets, input)?;
+    let upload = bucket
+        .uploads
+        .get(&id)
+        .filter(|u| u.key == key)
+        .ok_or_else(|| no_such_upload(&id))?;
+    check_write_conditions(bucket.current(&key), &key, input)?;
     let mut chosen: Vec<&Part> = Vec::with_capacity(requested.len());
     let mut last = 0;
     for (i, p) in requested.iter().enumerate() {
@@ -150,7 +156,6 @@ fn complete(buckets: &mut Buckets, ctx: &mut Ctx<'_>, input: &Value) -> OpResult
             checksum: p.checksum.clone(),
         })
         .collect();
-    let bucket = bucket_mut(buckets, input)?;
     let upload = bucket
         .uploads
         .remove(&id)

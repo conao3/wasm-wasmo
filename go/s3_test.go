@@ -335,7 +335,7 @@ func TestS3ListObjectsV2(t *testing.T) {
 			t.Fatalf("delimited: objects=%v prefixes=%v", objects, prefixes)
 		}
 
-		out, err := c.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String("list"), Prefix: aws.String("logs/"), Delimiter: aws.String("/"), StartAfter: aws.String("logs/2026/")})
+		out, err := c.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String("list"), Prefix: aws.String("logs/"), Delimiter: aws.String("/"), StartAfter: aws.String("logs/2026/02.log")})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -531,6 +531,62 @@ func TestS3MultipartETag(t *testing.T) {
 	}
 	if string(readAll(t, got.Body)) != "tail" || aws.ToInt32(got.PartsCount) != 2 {
 		t.Fatalf("part 2: parts=%d", aws.ToInt32(got.PartsCount))
+	}
+}
+
+func TestS3ConditionalMultipartCompletion(t *testing.T) {
+	ctx := context.Background()
+	c := s3Client(newMock(t), false)
+	const bucketName, keyName = "conditional", "report"
+	bucket, key := aws.String(bucketName), aws.String(keyName)
+	mustBucket(t, c, bucketName)
+	created, err := c.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{Bucket: bucket, Key: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	part, err := c.UploadPart(ctx, &s3.UploadPartInput{
+		Bucket: bucket, Key: key, UploadId: created.UploadId, PartNumber: aws.Int32(1), Body: strings.NewReader("replacement"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := s3.CompleteMultipartUploadInput{
+		Bucket: bucket, Key: key, UploadId: created.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: []types.CompletedPart{{PartNumber: aws.Int32(1), ETag: part.ETag}}},
+	}
+	input.IfMatch = aws.String(`"stale"`)
+	if _, err := c.CompleteMultipartUpload(ctx, &input); apiCode(err) != "NoSuchKey" || httpStatus(err) != 404 {
+		t.Fatalf("complete with If-Match on an absent key: %v", err)
+	}
+	old := putString(t, c, bucketName, keyName, "original")
+	input.IfMatch = nil
+	input.IfNoneMatch = aws.String("*")
+	if _, err := c.CompleteMultipartUpload(ctx, &input); apiCode(err) != "PreconditionFailed" || httpStatus(err) != 412 {
+		t.Fatalf("complete over an existing key with If-None-Match: %v", err)
+	}
+	input.IfNoneMatch = nil
+	input.IfMatch = aws.String(`"stale"`)
+	if _, err := c.CompleteMultipartUpload(ctx, &input); apiCode(err) != "PreconditionFailed" || httpStatus(err) != 412 {
+		t.Fatalf("complete with a stale ETag: %v", err)
+	}
+	get := func(want string) {
+		t.Helper()
+		reply, err := c.GetObject(ctx, &s3.GetObjectInput{Bucket: bucket, Key: key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body := string(readAll(t, reply.Body)); body != want {
+			t.Fatalf("object body = %q, want %q", body, want)
+		}
+	}
+	get("original")
+	input.IfMatch = old.ETag
+	if _, err := c.CompleteMultipartUpload(ctx, &input); err != nil {
+		t.Fatalf("complete the same upload with the current ETag: %v", err)
+	}
+	get("replacement")
+	if _, err := c.CompleteMultipartUpload(ctx, &input); apiCode(err) != "NoSuchUpload" || httpStatus(err) != 404 {
+		t.Fatalf("completed upload should no longer exist: %v", err)
 	}
 }
 

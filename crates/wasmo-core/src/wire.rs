@@ -18,14 +18,7 @@ pub struct Request {
 
 impl Request {
     pub fn from_meta(meta: RequestMeta, body: Vec<u8>) -> Self {
-        let after_scheme = meta
-            .url
-            .split_once("://")
-            .map_or(meta.url.as_str(), |(_, rest)| rest);
-        let path_and_query = after_scheme.find('/').map_or("/", |i| &after_scheme[i..]);
-        let (path, query) = path_and_query
-            .split_once('?')
-            .unwrap_or((path_and_query, ""));
+        let (path, query) = request_target(&meta.url);
         let headers = meta
             .headers
             .into_iter()
@@ -45,6 +38,44 @@ impl Request {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
+    }
+}
+
+// Split only the request-target delimiters; preserve the path and query bytes
+// for protocol-specific decoding (notably S3 keys and presigned requests).
+fn request_target(url: &str) -> (&str, &str) {
+    let url = url.split_once('#').map_or(url, |(target, _)| target);
+    let target = if url.starts_with(['/', '?']) {
+        url
+    } else {
+        let authority_and_target = url.split_once("://").map_or(url, |(_, rest)| rest);
+        authority_and_target
+            .find(['/', '?'])
+            .map_or("", |start| &authority_and_target[start..])
+    };
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    (if path.is_empty() { "/" } else { path }, query)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::request_target;
+
+    #[test]
+    fn preserves_root_query_and_escaped_path() {
+        for (url, expected) in [
+            ("http://wasmo.local", ("/", "")),
+            ("http://wasmo.local?key=a/b", ("/", "key=a/b")),
+            ("http://wasmo.local?uploads#ignored", ("/", "uploads")),
+            ("?key=value", ("/", "key=value")),
+            ("/bucket//a%2Fb?x=%23#ignored", ("/bucket//a%2Fb", "x=%23")),
+            (
+                "/bucket/https://a?key=value",
+                ("/bucket/https://a", "key=value"),
+            ),
+        ] {
+            assert_eq!(request_target(url), expected, "{url}");
+        }
     }
 }
 

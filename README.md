@@ -75,7 +75,7 @@ var out = await ddb.GetItemAsync("users", key);
 | STS | Caller identity, assume-role family, session and federation tokens |
 | SQS | All 23 operations: standard and FIFO queues, batches, visibility, dead-letter redrive, move tasks |
 | DynamoDB | Tables and indexes, items with condition/update/projection expressions, Query/Scan, batches, transactions, PartiQL, TTL, backups |
-| S3 | Buckets, objects, listing, multipart, versioning, checksums, tagging, ACLs, Object Lock, bucket configuration, presigned GET, virtual-hosted and path-style addressing, event notifications |
+| S3 | Buckets, objects, listing, multipart (including conditional completion with `If-Match` or `If-None-Match: *`), versioning, checksums, tagging, ACLs, Object Lock, bucket configuration, presigned GET, virtual-hosted and path-style addressing, event notifications |
 | SNS | Topics, subscriptions with confirmation, Publish/PublishBatch, filter policies, raw delivery, FIFO topics, dead-letter redrive, platform endpoints, SMS settings |
 | EventBridge | Buses, rules and targets, event patterns, input transformers, PutEvents, archives and replays, permissions, connections, API destinations |
 | Secrets Manager | Secrets, versions and staging labels, delete and restore, rotation settings, random passwords, resource policies, BatchGetSecretValue |
