@@ -340,6 +340,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           ref: v${{ needs.check.outputs.version }}
+          fetch-depth: 0
       - run: scripts/version.sh check "v$VERSION"
         env:
           VERSION: ${{ needs.check.outputs.version }}
