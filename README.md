@@ -6,7 +6,7 @@
 
 <p align="center">
   <a href="https://github.com/conao3/wasm-wasmo/releases/latest"><img src="https://img.shields.io/github/v/release/conao3/wasm-wasmo" alt="Latest release"></a>
-  <a href="https://github.com/conao3/wasm-wasmo/actions/workflows/ci.yml"><img src="https://github.com/conao3/wasm-wasmo/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/conao3/wasm-wasmo/actions/workflows/ci.yml"><img src="https://github.com/conao3/wasm-wasmo/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/wasm-wasmo" alt="License: Apache-2.0"></a>
   <a href="https://github.com/conao3/wasm-wasmo/stargazers"><img src="https://img.shields.io/github/stars/conao3/wasm-wasmo?style=flat" alt="GitHub stars"></a>
 </p>
@@ -450,7 +450,7 @@ make test   # cargo test + build wasm + go test + node --test + bun test + mvn v
 make lint   # VERSION check, actionlint, shellcheck, rustfmt, clippy, gofmt, go vet, tsc, prettier, google-java-format, javac -Xlint, dotnet format, dotnet build (warnings as errors), ruff, rubocop
 ```
 
-`make dist` builds the module once and packs every package into `dist/`. `VERSION` holds the version all packages share; `make version` writes it into every manifest. Releases run from one manual dispatch of the release workflow (`gh workflow run release.yml --ref main -f version_bump=patch`), which bumps the version, pushes the `v<VERSION>` tag, and publishes every package; see `RELEASING.md`. The release notes of each version are the notes GitHub generates for its GitHub Release (https://github.com/conao3/wasm-wasmo/releases).
+`make dist` builds the module once and packs every package into `dist/`. `VERSION` holds the version all packages share; `make version` writes it into every manifest. Releases run from one manual dispatch of the release workflow (`gh workflow run release.yml --ref master -f version_bump=patch`), which bumps the version, pushes the `v<VERSION>` tag, and publishes every package; see `RELEASING.md`. The release notes of each version are the notes GitHub generates for its GitHub Release (https://github.com/conao3/wasm-wasmo/releases).
 
 ## License
 
