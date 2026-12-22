@@ -1,6 +1,14 @@
-// Package wasmo runs a stateful AWS mock inside the test process. Each Mock
-// owns an independent WebAssembly instance, so state never leaks between
-// mocks.
+// Package wasmo runs a stateful AWS mock inside the test process for AWS SDK
+// for Go v2, backed by a single WebAssembly module executed with wazero
+// (pure Go, CGO_ENABLED=0).
+//
+// Call [New] to create an isolated [Mock], pass [Mock.Config] to any AWS SDK
+// for Go v2 service client, bind Go callbacks to Lambda functions with
+// [Mock.RegisterFunction], send unsigned raw HTTP requests (such as API
+// Gateway execute-api calls or presigned S3 URLs) through [Mock.Do], and
+// release the instance with [Mock.Close]. SigV4 signatures are not
+// cryptographically verified because traffic never leaves the test process;
+// requests are routed from the credential scope and request headers.
 package wasmo
 
 import (

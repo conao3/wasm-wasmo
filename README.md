@@ -66,7 +66,7 @@ var out = await ddb.GetItemAsync("users", key);
 - **Lambda handlers in your test's language.** You register a function in Go, TypeScript, Java, C#, Python, or Ruby, and each invocation path calls it.
 - **Checked against AWS.** The protocol codecs run botocore's protocol test suite, and the services replay parity fixtures whose expectations come from real AWS.
 
-> **Status:** early development. The adapters for Go (AWS SDK for Go v2), JavaScript (AWS SDK for JavaScript v3), the JVM (AWS SDK for Java v2), .NET (AWS SDK for .NET v4), Python (boto3), and Ruby (AWS SDK for Ruby v3) are each tested through their SDK against all 19 emulated services: STS, SQS, DynamoDB, S3, SNS, EventBridge, Secrets Manager, SSM Parameter Store, KMS, IAM, CloudWatch, CloudWatch Logs, Kinesis, Data Firehose, DynamoDB Streams, Lambda, whose function handlers are registered in the test's own language, Step Functions, API Gateway REST APIs, and API Gateway HTTP APIs. Go covers each service in depth; the other 5 run at least 1 end-to-end scenario per service (cross-service delivery for SNS, EventBridge, and Firehose, a state machine that calls a registered handler, and a REST API invoked over HTTP).
+> **Status:** early development. The adapters for Go (AWS SDK for Go v2), JavaScript (AWS SDK for JavaScript v3), the JVM (AWS SDK for Java v2), .NET (AWS SDK for .NET v4), Python (boto3), and Ruby (AWS SDK for Ruby v3) are each tested through their SDK against all 19 emulated services: STS, SQS, DynamoDB, S3, SNS, EventBridge, Secrets Manager, SSM Parameter Store, KMS, IAM, CloudWatch, CloudWatch Logs, Kinesis, Data Firehose, DynamoDB Streams, Lambda, whose function handlers are registered in the test's own language, Step Functions, API Gateway REST APIs, and API Gateway HTTP APIs. Go covers each service in depth; the other 5 run at least 1 end-to-end scenario per service (cross-service delivery for SNS, EventBridge, and Firehose, a state machine that calls a registered handler, and REST and HTTP APIs invoked over HTTP).
 
 ## Coverage
 
@@ -152,6 +152,10 @@ The module needs no WASI. It imports 3 host functions and exports 4:
 A request is a JSON meta (`{method, url, headers}`) plus raw body bytes. A response frame is a big-endian `u32` meta length, the meta JSON, then the body. The meta is `{status, headers}`, or `{"await": "<token>"}` when the response depends on an invocation that is still queued: a synchronous Invoke, or a `StartSyncExecution`, `TestInvokeMethod`, or `execute-api` request whose state machine, integration, or authorizer reaches a Lambda handler.
 
 The invocation meta is a JSON object with `id`, `functionName`, `functionVersion`, `invokedFunctionArn`, `memoryLimitInMB`, `timeoutSeconds`, `deadlineMs`, `awsRequestId`, `logGroupName`, `logStreamName`, `invocationType`, `environment` (the function's variables plus `AWS_REGION`, `AWS_LAMBDA_FUNCTION_NAME`, and the other variables Lambda sets), `account`, `region`, and `clientContext` when the caller sent one; the payload is the event JSON. The completion meta is `{id, registered, error, log}`: `registered: false` when no handler is bound to the function name (the invocation fails with `Runtime.HandlerNotFound`), `error: {type, message, stackTrace}` when the handler failed (the payload is then ignored and the function error is `{"errorMessage", "errorType", "stackTrace"}`), and `log` for the lines the handler wrote; the completion payload is the handler's JSON response.
+
+wasmo extracts the target service and region from the SigV4 `Authorization` header (or presigned query parameters), host header, and `X-Amz-Target`, and intentionally does not verify cryptographic SigV4 signatures because all traffic stays inside your test process rather than crossing a network boundary.
+
+The completion meta also supports optional `"await"` and `"cancelAwait"` tokens so concurrent requests waiting on different Lambda callbacks correlate strictly with their own settlement and release orphaned waiters if an adapter aborts early.
 
 After `wasmo_handle` returns, an adapter runs the queued invocations in order, outside its per-mock lock, and passes each result to `wasmo_complete`, which may queue more invocations (destinations, event source batches, retries); it repeats until the queue is empty and the frame no longer awaits. Handlers can therefore send requests to the same mock, and async handlers (JavaScript, .NET) are awaited between the 2 calls.
 
@@ -248,6 +252,35 @@ res, _ := m.Do(req)
 // res.StatusCode is 200 and the body is the handler's body
 ```
 
+## Go
+
+`github.com/conao3/wasm-wasmo/go` runs on [wazero](https://wazero.io/) in pure Go (`CGO_ENABLED=0`) and plugs into the AWS SDK for Go v2 as an `aws.HTTPClient`. The WebAssembly module is compiled once per process (`sync.Once`); each `wasmo.New(ctx)` creates an isolated instance safe for `t.Parallel()` tests and concurrent goroutines. Tagged `go/v<VERSION>` releases embed `wasmo.wasm`; in a local git checkout, run `make wasm` before `go test`.
+
+```go
+func newMock(t *testing.T) *wasmo.Mock {
+	t.Helper()
+	ctx := context.Background()
+	m, err := wasmo.New(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close(ctx) })
+	return m
+}
+
+func TestOrders(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	m := newMock(t)
+	ddb := dynamodb.NewFromConfig(m.Config())
+	// use ddb, m.RegisterFunction(...), or m.Do(req) for raw execute-api / presigned HTTP requests
+	_ = ddb
+	_ = ctx
+}
+```
+
+`m.Config()` returns an `aws.Config` targeting `http://wasmo.local` in `us-east-1` with dummy credentials (override `cfg.Region` for multi-region tests). `m.Do(req)` sends raw `*http.Request` calls such as API Gateway `execute-api` requests or presigned S3 URLs, and `m.Close(ctx)` is idempotent. See `go/README.md` for details.
+
 ## JavaScript / TypeScript
 
 `@conao3/wasmo` plugs into the AWS SDK for JavaScript v3 as a `requestHandler`. It runs on Node.js 22+ and Bun, ships ESM with type declarations, and has no runtime dependencies. The WebAssembly module is compiled once per process; each `mockAws()` gets its own instance.
@@ -308,6 +341,45 @@ test("rejects a duplicate", async () => {
 ```
 
 Jest: the package is ESM, so run Jest in ESM mode (`NODE_OPTIONS=--experimental-vm-modules npx jest`). The test body is the same as with Vitest, using Jest's globals.
+
+## JVM
+
+`io.github.conao3:wasmo` (Java 17+) implements `SdkHttpClient` from the AWS SDK for Java v2. At package build time, [Chicory](https://chicory.dev/) compiles `wasmo.wasm` ahead-of-time into pure JVM bytecode inside the JAR, so tests run with zero JNI or native libraries on every OS and architecture. Import `software.amazon.awssdk:bom` in `<dependencyManagement>` (or Gradle's `platform("software.amazon.awssdk:bom:<version>")`) alongside the `io.github.conao3:wasmo` test dependency from [Install](#install) so every AWS SDK module resolves to a single version.
+
+JUnit 5 with `try-with-resources`:
+
+```java
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import io.github.conao3.wasmo.Wasmo;
+import org.junit.jupiter.api.Test;
+import software.amazon.awssdk.awscore.client.builder.AwsClientBuilder;
+import software.amazon.awssdk.awscore.client.builder.AwsSyncClientBuilder;
+import software.amazon.awssdk.services.sqs.SqsClient;
+
+class QueueTest {
+    static <B extends AwsClientBuilder<B, C> & AwsSyncClientBuilder<B, C>, C> C client(
+            Wasmo mock, B builder) {
+        return builder.httpClient(mock)
+                .endpointOverride(mock.endpoint())
+                .region(mock.region())
+                .credentialsProvider(mock.credentialsProvider())
+                .build();
+    }
+
+    @Test
+    void roundTripsMessages() {
+        try (var mock = Wasmo.create()) {
+            var sqs = client(mock, SqsClient.builder());
+            var url = sqs.createQueue(r -> r.queueName("jobs")).queueUrl();
+            sqs.sendMessage(r -> r.queueUrl(url).messageBody("hi"));
+            assertEquals("hi", sqs.receiveMessage(r -> r.queueUrl(url)).messages().get(0).body());
+        }
+    }
+}
+```
+
+Each `Wasmo.create()` allocates an isolated Chicory instance and serializes calls into it across threads; closing the mock releases the instance so later calls throw `IllegalStateException`.
 
 ## .NET
 
@@ -449,6 +521,8 @@ nix develop
 make test   # cargo test + build wasm + go test + node --test + bun test + mvn verify + dotnet test + pytest + rake test
 make lint   # VERSION check, actionlint, shellcheck, rustfmt, clippy, gofmt, go vet, tsc, prettier, google-java-format, javac -Xlint, dotnet format, dotnet build (warnings as errors), ruff, rubocop
 ```
+
+`wasmo.wasm` is a generated build artifact and is never committed to `master`; run `make wasm` before running an individual adapter's test runner directly from a local checkout (`make test` and `make lint` build and copy it automatically). See `AGENTS.md` for architecture invariants, conformance/parity ratchets, and service addition steps.
 
 `make dist` builds the module once and packs every package into `dist/`. `VERSION` holds the version all packages share; `make version` writes it into every manifest. Releases run from one manual dispatch of the release workflow (`gh workflow run release.yml --ref master -f version_bump=patch`), which bumps the version, pushes the `v<VERSION>` tag, and publishes every package; see `RELEASING.md`. The release notes of each version are the notes GitHub generates for its GitHub Release (https://github.com/conao3/wasm-wasmo/releases).
 
