@@ -1,6 +1,7 @@
 mod filter;
 mod params;
-mod pattern;
+#[doc(hidden)]
+pub mod pattern;
 mod tags;
 
 use std::collections::{BTreeMap, HashMap};

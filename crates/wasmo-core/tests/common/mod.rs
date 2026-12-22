@@ -267,7 +267,7 @@ impl Mock {
 
 impl Mock {
     /// An awsQuery call; returns the XML body.
-    pub fn query(&mut self, service: &str, params: &[(&str, &str)]) -> String {
+    pub fn query_raw(&mut self, service: &str, params: &[(&str, &str)]) -> (u16, String) {
         let body: Vec<String> = params
             .iter()
             .map(|(k, v)| format!("{k}={}", encode(v)))
@@ -279,8 +279,12 @@ impl Mock {
             vec![("content-type", "application/x-www-form-urlencoded".into())],
             body.join("&").into_bytes(),
         );
-        let text = String::from_utf8(res.body).unwrap();
-        assert_eq!(res.status, 200, "{text}");
+        (res.status, String::from_utf8(res.body).unwrap())
+    }
+
+    pub fn query(&mut self, service: &str, params: &[(&str, &str)]) -> String {
+        let (status, text) = self.query_raw(service, params);
+        assert_eq!(status, 200, "{text}");
         text
     }
 }

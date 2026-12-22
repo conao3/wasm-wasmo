@@ -352,6 +352,10 @@ pub fn get(data: &Value, path: &str) -> Result<Option<Value>, String> {
 
 /// Whether `p` is a path over the input (`$...`) or the context object
 /// (`$$...`).
+pub fn compile(path: &str) -> Result<(), String> {
+    parse(path).map(|_| ())
+}
+
 pub fn valid(p: &str) -> bool {
     let p = p
         .strip_prefix('$')

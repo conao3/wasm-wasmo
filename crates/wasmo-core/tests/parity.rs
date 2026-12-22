@@ -770,15 +770,99 @@ fn same(a: &Value, b: &Value) -> bool {
     }
 }
 
+#[derive(Debug, Clone)]
+enum IgnoreSeg<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
+fn parse_ignore_path(path: &str) -> Vec<IgnoreSeg<'_>> {
+    let mut segs = Vec::new();
+    for part in path.split('.').filter(|p| !p.is_empty()) {
+        let mut rest = part;
+        while let Some(open) = rest.find('[') {
+            if open > 0 {
+                segs.push(IgnoreSeg::Key(&rest[..open]));
+            }
+            let after = &rest[open + 1..];
+            if let Some(close) = after.find(']') {
+                if let Ok(idx) = after[..close].parse::<usize>() {
+                    segs.push(IgnoreSeg::Index(idx));
+                }
+                rest = &after[close + 1..];
+            } else {
+                segs.push(IgnoreSeg::Key(rest));
+                rest = "";
+            }
+        }
+        if !rest.is_empty() {
+            segs.push(IgnoreSeg::Key(rest));
+        }
+    }
+    segs
+}
+
+fn remove_segments(cur: &mut Value, segs: &[IgnoreSeg<'_>]) {
+    let Some((first, rest)) = segs.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        match (cur, first) {
+            (Value::Object(map), IgnoreSeg::Key(k)) => {
+                map.remove(*k);
+            }
+            (Value::Array(arr), IgnoreSeg::Index(i)) => {
+                if let Some(slot) = arr.get_mut(*i) {
+                    *slot = Value::Null;
+                }
+            }
+            (Value::Array(arr), IgnoreSeg::Key(k)) => {
+                if let Ok(i) = k.parse::<usize>()
+                    && let Some(slot) = arr.get_mut(i)
+                {
+                    *slot = Value::Null;
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
+    match (cur, first) {
+        (Value::Object(map), IgnoreSeg::Key(k)) => {
+            if let Some(next) = map.get_mut(*k) {
+                remove_segments(next, rest);
+            }
+        }
+        (Value::Array(arr), IgnoreSeg::Index(i)) => {
+            if let Some(next) = arr.get_mut(*i) {
+                remove_segments(next, rest);
+            }
+        }
+        (Value::Array(arr), IgnoreSeg::Key(k)) => {
+            if let Ok(i) = k.parse::<usize>()
+                && let Some(next) = arr.get_mut(i)
+            {
+                remove_segments(next, rest);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn remove_ignore_path(v: &mut Value, path: &str) {
+    let segs = parse_ignore_path(path);
+    remove_segments(v, &segs);
+}
+
 fn compare(actual: &Value, step: &Value) -> Result<(), String> {
-    let mut a = actual.as_object().cloned().unwrap_or_default();
-    let mut e = step["expected"].as_object().cloned().unwrap_or_default();
+    let mut a = Value::Object(actual.as_object().cloned().unwrap_or_default());
+    let mut e = Value::Object(step["expected"].as_object().cloned().unwrap_or_default());
     for path in step["ignorePaths"].as_array().into_iter().flatten() {
         let path = path.as_str().unwrap_or_default();
-        a.remove(path);
-        e.remove(path);
+        remove_ignore_path(&mut a, path);
+        remove_ignore_path(&mut e, path);
     }
-    let (na, ne) = deep_normalize(Some(&Value::Object(a)), &Value::Object(e));
+    let (na, ne) = deep_normalize(Some(&a), &e);
     let (na, ne) = (na.unwrap(), ne.unwrap());
     if same(&na, &ne) {
         Ok(())
@@ -924,13 +1008,6 @@ fn parity_fixtures() {
     }
     let expected = read_ids("parity-passing.txt");
     let gaps = read_ids("parity-gaps.txt");
-    for id in passing.intersection(&gaps) {
-        println!("gap now passes, remove it from parity-gaps.txt: {id}");
-    }
-    let newly = passing.difference(&expected).count();
-    if newly > 0 {
-        println!("{newly} newly passing fixtures; rerun with UPDATE_PARITY=1 to record them");
-    }
     if let Ok(filter) = std::env::var("PARITY_SHOW") {
         for (id, e) in failures.iter().filter(|(id, _)| id.contains(&filter)) {
             println!("FAIL {id}: {e}");
@@ -949,4 +1026,41 @@ fn parity_fixtures() {
             .collect::<Vec<_>>()
             .join("\n")
     );
+    let stale_gaps: Vec<_> = passing.intersection(&gaps).cloned().collect();
+    assert!(
+        stale_gaps.is_empty(),
+        "recorded parity gaps now pass; remove them from parity-gaps.txt and rerun with UPDATE_PARITY=1:\n{}",
+        stale_gaps.join("\n")
+    );
+    let newly_passing: Vec<_> = passing.difference(&expected).cloned().collect();
+    let missing_passing: Vec<_> = expected.difference(&passing).cloned().collect();
+    assert!(
+        passing == expected,
+        "parity passing set drifted (newly passing: {newly_passing:?}, missing: {missing_passing:?}); rerun with UPDATE_PARITY=1"
+    );
+}
+
+#[test]
+fn ignore_paths_deletes_nested_dot_and_bracket_segments() {
+    let actual = serde_json::json!({
+        "$metadata": { "httpStatusCode": 200 },
+        "Role": { "RoleName": "app", "CreateDate": "2026-01-01T00:00:00Z" },
+        "SecretList": [{ "Name": "s1", "ARN": "arn:actual" }],
+        "logGroups": [{ "logGroupName": "/app", "creationTime": 100 }]
+    });
+    let step = serde_json::json!({
+        "expected": {
+            "$metadata": { "httpStatusCode": 200 },
+            "Role": { "RoleName": "app", "CreateDate": "2024-01-01T00:00:00Z" },
+            "SecretList": [{ "Name": "s1", "ARN": "arn:expected" }],
+            "logGroups": [{ "logGroupName": "/app", "creationTime": 999 }]
+        },
+        "ignorePaths": [
+            "$metadata",
+            "Role.CreateDate",
+            "SecretList.0.ARN",
+            "logGroups[0].creationTime"
+        ]
+    });
+    compare(&actual, &step).expect("nested ignorePaths must strip differing fields");
 }

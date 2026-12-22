@@ -1,5 +1,7 @@
-mod filter;
-mod insights;
+#[doc(hidden)]
+pub mod filter;
+#[doc(hidden)]
+pub mod insights;
 
 use std::collections::{BTreeMap, HashMap};
 

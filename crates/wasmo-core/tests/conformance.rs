@@ -53,6 +53,7 @@ fn gap_ids() -> BTreeSet<String> {
         .unwrap()
         .lines()
         .filter_map(|l| l.split('\t').next())
+        .filter(|l| !l.is_empty())
         .map(str::to_string)
         .collect()
 }
@@ -137,7 +138,7 @@ fn run_case(direction: &str, meta: &Metadata, reg: &Registry, case: &Value) -> R
         "query" => Dialect::Query,
         "ec2" => Dialect::Ec2,
         "json" => return run_json_case(direction, reg, &op, case),
-        "smithy-rpc-v2-cbor" => return run_cbor_case(direction, reg, &op, case),
+        "smithy-rpc-v2-cbor" => return run_cbor_case(direction, reg, meta, &op, case),
         "rest-json" => return run_rest_case(direction, reg, meta, &op, case, BodyFormat::Json),
         "rest-xml" => return run_rest_case(direction, reg, meta, &op, case, BodyFormat::Xml),
         other => return Err(format!("protocol {other} not implemented")),
@@ -248,6 +249,7 @@ fn botocore_protocol_conformance() {
     let expected: BTreeSet<String> = fs::read_to_string(passing_file())
         .unwrap_or_default()
         .lines()
+        .filter(|l| !l.is_empty())
         .map(str::to_string)
         .collect();
     let gaps = gap_ids();
@@ -255,13 +257,6 @@ fn botocore_protocol_conformance() {
         .iter()
         .filter(|(id, _)| expected.contains(id) || !gaps.contains(id))
         .collect();
-    for id in passing.intersection(&gaps) {
-        println!("gap now passes, remove it from conformance-gaps.txt: {id}");
-    }
-    let newly = passing.difference(&expected).count();
-    if newly > 0 {
-        println!("{newly} newly passing cases; rerun with UPDATE_CONFORMANCE=1 to record them");
-    }
     if let Ok(filter) = std::env::var("CONFORMANCE_SHOW") {
         for (id, e) in failures.iter().filter(|(id, _)| id.contains(&filter)) {
             println!("FAIL {id}: {e}");
@@ -275,6 +270,18 @@ fn botocore_protocol_conformance() {
             .map(|(id, e)| format!("{id}: {e}"))
             .collect::<Vec<_>>()
             .join("\n")
+    );
+    let stale_gaps: Vec<_> = passing.intersection(&gaps).cloned().collect();
+    assert!(
+        stale_gaps.is_empty(),
+        "recorded gaps now pass; remove them from conformance-gaps.txt and rerun with UPDATE_CONFORMANCE=1:\n{}",
+        stale_gaps.join("\n")
+    );
+    let newly_passing: Vec<_> = passing.difference(&expected).cloned().collect();
+    let missing_passing: Vec<_> = expected.difference(&passing).cloned().collect();
+    assert!(
+        passing == expected,
+        "conformance passing set drifted (newly passing: {newly_passing:?}, missing: {missing_passing:?}); rerun with UPDATE_CONFORMANCE=1"
     );
 }
 
@@ -529,26 +536,44 @@ fn with_encoded_blobs(reg: &Registry, case: &Value, key: &str, shape: Option<&st
     case
 }
 
-fn cbor_json(bytes: &[u8]) -> Result<Value, String> {
+fn decode_cbor_body(bytes: &[u8]) -> Result<cbor::Cbor, String> {
     if bytes.is_empty() {
-        return Ok(Value::Object(Default::default()));
+        Ok(cbor::Cbor::Map(Vec::new()))
+    } else {
+        cbor::decode(bytes)
     }
-    let doc = wasmo_core::model::Shape {
-        kind: "structure".to_string(),
-        document: true,
-        ..Default::default()
-    };
-    Ok(cbor::from_wire(
-        &Registry::default(),
-        &cbor::decode(bytes)?,
-        &doc,
-        cbor::Epoch::Seconds,
-    ))
+}
+
+fn cbor_eq(a: &cbor::Cbor, b: &cbor::Cbor) -> bool {
+    use cbor::Cbor::*;
+    match (a, b) {
+        (Unsigned(x), Unsigned(y)) => x == y,
+        (Negative(x), Negative(y)) => x == y,
+        (Bytes(x), Bytes(y)) => x == y,
+        (Text(x), Text(y)) => x == y,
+        (Bool(x), Bool(y)) => x == y,
+        (Null, Null) | (Undefined, Undefined) => true,
+        (Float(x), Float(y)) => (x.is_nan() && y.is_nan()) || x == y,
+        (Tag(tx, vx), Tag(ty, vy)) => tx == ty && cbor_eq(vx, vy),
+        (Array(xs), Array(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| cbor_eq(x, y))
+        }
+        (Map(xs), Map(ys)) => {
+            xs.len() == ys.len()
+                && xs.iter().all(|(kx, vx)| {
+                    ys.iter()
+                        .find(|(ky, _)| cbor_eq(kx, ky))
+                        .is_some_and(|(_, vy)| cbor_eq(vx, vy))
+                })
+        }
+        _ => false,
+    }
 }
 
 fn run_cbor_case(
     direction: &str,
     reg: &Registry,
+    meta: &Metadata,
     op: &Operation,
     case: &Value,
 ) -> Result<(), String> {
@@ -569,26 +594,82 @@ fn run_cbor_case(
         .map_err(|e| format!("{}: {}", e.code, e.message))?;
         return compare_params(&actual, case);
     }
-    let expected = cbor_json(&b64("response", "body")?)?;
-    let actual = if let Some((mut error, shape_name)) = case_error(reg, op, case, |name| {
+    let expected_cbor = decode_cbor_body(&b64("response", "body")?)?;
+    let actual_res = if let Some((mut error, shape_name)) = case_error(reg, op, case, |name| {
         query::error_code(name, reg.shape(name))
     }) {
         let shape = shape_name.as_deref().map(|n| reg.shape(n));
+        let status = shape
+            .and_then(|s| s.error.as_ref()?.http_status_code)
+            .unwrap_or(error.status);
+        let query_code = shape_name.as_deref().zip(shape).map_or_else(
+            || error.code.clone(),
+            |(name, s)| {
+                s.error
+                    .as_ref()
+                    .and_then(|e| e.code.clone())
+                    .unwrap_or_else(|| name.to_string())
+            },
+        );
+        let sender_fault = shape.is_none_or(|s| {
+            s.error
+                .as_ref()
+                .is_none_or(|e| e.sender_fault || e.http_status_code.is_none_or(|c| c < 500))
+        });
         if let Some(name) = &shape_name {
             error.code = name.clone();
         }
-        cbor::error_body(reg, &error, shape, cbor::Epoch::Seconds)
+        let mut headers = vec![
+            ("content-type".to_string(), "application/cbor".to_string()),
+            ("smithy-protocol".to_string(), "rpc-v2-cbor".to_string()),
+        ];
+        if meta.aws_query_compatible.is_some() {
+            let fault = if sender_fault { "Sender" } else { "Receiver" };
+            headers.push((
+                "x-amzn-query-error".to_string(),
+                format!("{query_code};{fault}"),
+            ));
+        }
+        HttpResponse {
+            status,
+            headers,
+            body: cbor::error_body(reg, &error, shape, cbor::Epoch::Seconds),
+        }
     } else {
         let result = case
             .get("result")
             .cloned()
             .unwrap_or(Value::Object(Default::default()));
-        cbor::serialize(
+        let body = cbor::serialize(
             reg,
             &result,
             op.output.as_ref().map(|o| reg.shape(&o.shape)),
             cbor::Epoch::Seconds,
-        )
+        );
+        HttpResponse {
+            status: 200,
+            headers: vec![
+                ("content-type".to_string(), "application/cbor".to_string()),
+                ("smithy-protocol".to_string(), "rpc-v2-cbor".to_string()),
+            ],
+            body,
+        }
     };
-    compare_json(&cbor_json(&actual)?, &expected.to_string())
+    if let Some(status) = case["response"]["status_code"].as_u64()
+        && u64::from(actual_res.status) != status
+    {
+        return Err(format!(
+            "status: actual {}, expected {status}",
+            actual_res.status
+        ));
+    }
+    compare_headers(&actual_res, case)?;
+    let actual_cbor = decode_cbor_body(&actual_res.body)?;
+    if cbor_eq(&actual_cbor, &expected_cbor) {
+        Ok(())
+    } else {
+        Err(format!(
+            "cbor ast mismatch\n  actual:   {actual_cbor:?}\n  expected: {expected_cbor:?}"
+        ))
+    }
 }

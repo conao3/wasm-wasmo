@@ -1,4 +1,5 @@
-mod asl;
+#[doc(hidden)]
+pub mod asl;
 mod executions;
 mod interp;
 mod machines;

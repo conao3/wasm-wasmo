@@ -79,7 +79,7 @@ fn tokens(src: &str) -> Vec<String> {
             i += 2;
             continue;
         }
-        if "()<>=".contains(c) {
+        if "()<>=!&|".contains(c) {
             out.push(c.to_string());
             i += 1;
             continue;

@@ -155,6 +155,7 @@ pub struct Metadata {
     pub json_version: Option<String>,
     pub xml_namespace: Option<String>,
     pub service_id: Option<String>,
+    pub aws_query_compatible: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default)]

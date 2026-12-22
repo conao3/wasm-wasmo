@@ -1,12 +1,17 @@
 mod admin;
-mod attr;
-mod expr;
+#[doc(hidden)]
+pub mod attr;
+#[doc(hidden)]
+pub mod expr;
 mod items;
 mod legacy;
-mod number;
-mod partiql;
+#[doc(hidden)]
+pub mod number;
+#[doc(hidden)]
+pub mod partiql;
 mod streams;
-mod table;
+#[doc(hidden)]
+pub mod table;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};

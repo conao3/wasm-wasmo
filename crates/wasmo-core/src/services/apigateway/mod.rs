@@ -4,7 +4,8 @@ pub(crate) mod invoke;
 pub(crate) mod proxy;
 mod rest;
 pub(crate) mod store;
-pub(crate) mod vtl;
+#[doc(hidden)]
+pub mod vtl;
 
 use std::collections::{BTreeMap, HashMap};
 
