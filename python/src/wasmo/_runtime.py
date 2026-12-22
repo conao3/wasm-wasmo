@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import threading
@@ -44,6 +45,7 @@ class Instance:
         engine, module = _module()
         self._store = wasmtime.Store(engine)
         self._pending: list[tuple[bytes, bytes]] | None = None
+        self._poisoned: BaseException | None = None
         linker = wasmtime.Linker(engine)
         linker.define_func(
             "wasmo", "now_ms", wasmtime.FuncType([], [wasmtime.ValType.f64()]), _now_ms
@@ -70,6 +72,10 @@ class Instance:
         self._handle = exports["wasmo_handle"]
         self._complete = exports["wasmo_complete"]
 
+    @property
+    def poisoned(self) -> bool:
+        return self._poisoned is not None
+
     def _invoke(
         self,
         caller: wasmtime.Caller,
@@ -90,9 +96,21 @@ class Instance:
         return ctypes.addressof(self._memory.data_ptr(self._store).contents) + ptr
 
     def _put(self, data: bytes) -> int:
-        ptr = self._alloc(self._store, len(data)) & 0xFFFFFFFF
+        try:
+            ptr = self._alloc(self._store, len(data)) & 0xFFFFFFFF
+        except BaseException as e:
+            if self._poisoned is None:
+                self._poisoned = e
+            raise
         if data:
-            ctypes.memmove(self._span(ptr, len(data)), data, len(data))
+            try:
+                ctypes.memmove(self._span(ptr, len(data)), data, len(data))
+            except BaseException as e:
+                with contextlib.suppress(BaseException):
+                    self._free(self._store, ptr, len(data))
+                if self._poisoned is None:
+                    self._poisoned = e
+                raise
         return ptr
 
     def handle(self, meta: bytes, body: bytes, pending: list[tuple[bytes, bytes]]) -> bytes:
@@ -108,16 +126,29 @@ class Instance:
     def _call(
         self, fn: wasmtime.Func, meta: bytes, body: bytes, pending: list[tuple[bytes, bytes]]
     ) -> bytes | None:
+        if self._poisoned is not None:
+            raise RuntimeError(f"wasmo: instance poisoned by previous trap: {self._poisoned}")
         meta_ptr = self._put(meta)
-        body_ptr = self._put(body)
+        try:
+            body_ptr = self._put(body)
+        except BaseException as e:
+            with contextlib.suppress(BaseException):
+                self._free(self._store, meta_ptr, len(meta))
+            if self._poisoned is None:
+                self._poisoned = e
+            raise
         self._pending = pending
         try:
             res = fn(self._store, meta_ptr, len(meta), body_ptr, len(body))
+            if res == 0:
+                return None
+            ptr, length = (res >> 32) & 0xFFFFFFFF, res & 0xFFFFFFFF
+            frame = ctypes.string_at(self._span(ptr, length), length)
+            self._free(self._store, ptr, length)
+            return frame
+        except BaseException as e:
+            if self._poisoned is None:
+                self._poisoned = e
+            raise
         finally:
             self._pending = None
-        if res == 0:
-            return None
-        ptr, length = (res >> 32) & 0xFFFFFFFF, res & 0xFFFFFFFF
-        frame = ctypes.string_at(self._span(ptr, length), length)
-        self._free(self._store, ptr, length)
-        return frame

@@ -502,3 +502,83 @@ fn stream_esm_partial_batch_failure_resets_retry_budget_on_advance() {
     }
     assert_eq!(*attempt.borrow(), 5);
 }
+
+#[test]
+fn out_of_order_await_correlation_and_cancel_await_cleanup() {
+    let mut m = Mock::new();
+    m.create("fn-a");
+    m.create("fn-b");
+
+    let start_invoke = |m: &mut Mock, name: &str, body: &str| -> (String, String) {
+        let req = Request::from_meta(
+            RequestMeta {
+                method: "POST".into(),
+                url: format!("http://wasmo.local/2015-03-31/functions/{name}/invocations"),
+                headers: vec![(
+                    "authorization".into(),
+                    "AWS4-HMAC-SHA256 Credential=test/20260101/us-east-1/lambda/aws4_request, SignedHeaders=host, Signature=x".into(),
+                )],
+            },
+            body.as_bytes().to_vec(),
+        );
+        let res = m.emu.handle(&req);
+        let await_tok = res.awaiting.expect("sync invoke must await");
+        let (inv_meta, _) = m.queue.borrow_mut().pop().expect("queued invocation");
+        let inv_id = inv_meta["id"].as_str().unwrap().to_string();
+        (await_tok, inv_id)
+    };
+
+    let (tok1, id1) = start_invoke(&mut m, "fn-a", r#"{"req":1}"#);
+    let (tok2, id2) = start_invoke(&mut m, "fn-b", r#"{"req":2}"#);
+    assert_ne!(tok1, tok2);
+
+    // Completing id1 while awaiting tok2 must not steal tok1's ready response.
+    let wrong_waiter = m.emu.complete(
+        json!({ "id": id1, "await": tok2 }).to_string().as_bytes(),
+        br#""from-a""#.to_vec(),
+    );
+    assert!(wrong_waiter.is_none());
+
+    // Completing id2 while awaiting tok2 returns tok2's exact response.
+    let ans2 = m
+        .emu
+        .complete(
+            json!({ "id": id2, "await": tok2 }).to_string().as_bytes(),
+            br#""from-b""#.to_vec(),
+        )
+        .expect("tok2 response must be ready");
+    assert_eq!(ans2.status, 200);
+    assert_eq!(ans2.body, br#""from-b""#);
+
+    // Caller 1 polls for its already-settled tok1 response and retrieves it cleanly.
+    let ans1 = m
+        .emu
+        .complete(
+            json!({ "await": tok1, "cancelAwait": tok1 })
+                .to_string()
+                .as_bytes(),
+            Vec::new(),
+        )
+        .expect("tok1 response must still be buffered");
+    assert_eq!(ans1.status, 200);
+    assert_eq!(ans1.body, br#""from-a""#);
+
+    // Aborting and cancelling an abandoned waiter leaves zero buffered responses behind.
+    let (tok3, id3) = start_invoke(&mut m, "fn-a", r#"{"req":3}"#);
+    let aborted = m.emu.complete(
+        json!({
+            "id": id3,
+            "await": "",
+            "cancelAwait": tok3,
+            "error": { "type": "AbortError", "message": "invocation aborted" }
+        })
+        .to_string()
+        .as_bytes(),
+        Vec::new(),
+    );
+    assert!(aborted.is_none());
+    let late_poll = m
+        .emu
+        .complete(json!({ "await": tok3 }).to_string().as_bytes(), Vec::new());
+    assert!(late_poll.is_none());
+}

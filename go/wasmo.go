@@ -84,12 +84,15 @@ func loadEngine(ctx context.Context) (*engine, error) {
 
 // Mock is an isolated in-process AWS. It implements aws.HTTPClient.
 type Mock struct {
-	mu       sync.Mutex
-	module   api.Module
-	alloc    api.Function
-	free     api.Function
-	handle   api.Function
-	complete api.Function
+	mu         sync.Mutex
+	module     api.Module
+	alloc      api.Function
+	free       api.Function
+	handle     api.Function
+	complete   api.Function
+	closed     bool
+	poisoned   error
+	generation uint64
 
 	fnMu      sync.Mutex
 	functions map[string]Handler
@@ -116,7 +119,23 @@ func New(ctx context.Context) (*Mock, error) {
 
 // Close releases the WebAssembly instance.
 func (m *Mock) Close(ctx context.Context) error {
-	return m.module.Close(ctx)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil
+	}
+	m.closed = true
+	m.generation++
+	mod := m.module
+	m.module = nil
+	m.alloc = nil
+	m.free = nil
+	m.handle = nil
+	m.complete = nil
+	if mod == nil {
+		return nil
+	}
+	return mod.Close(ctx)
 }
 
 // Config returns an aws.Config whose clients talk to this Mock.
@@ -144,11 +163,17 @@ type responseMeta struct {
 func (m *Mock) put(ctx context.Context, data []byte) (uint32, error) {
 	res, err := m.alloc.Call(ctx, uint64(len(data)))
 	if err != nil {
+		m.poisoned = err
 		return 0, err
 	}
 	ptr := uint32(res[0])
 	if len(data) > 0 && !m.module.Memory().Write(ptr, data) {
-		return 0, fmt.Errorf("wasmo: write out of range")
+		if m.free != nil {
+			_, _ = m.free.Call(ctx, uint64(ptr), uint64(len(data)))
+		}
+		werr := fmt.Errorf("wasmo: write out of range")
+		m.poisoned = werr
+		return 0, werr
 	}
 	return ptr, nil
 }
@@ -157,6 +182,7 @@ func (m *Mock) put(ctx context.Context, data []byte) (uint32, error) {
 func (m *Mock) Do(r *http.Request) (*http.Response, error) {
 	var body []byte
 	if r.Body != nil {
+		defer r.Body.Close()
 		var err error
 		if body, err = io.ReadAll(r.Body); err != nil {
 			return nil, err
@@ -189,56 +215,185 @@ func (m *Mock) Do(r *http.Request) (*http.Response, error) {
 	}, nil
 }
 
+func decodeFrame(frame []byte) (*responseMeta, []byte, error) {
+	if len(frame) < 4 {
+		return nil, nil, fmt.Errorf("wasmo: truncated response frame")
+	}
+	metaLen := binary.BigEndian.Uint32(frame[:4])
+	if uint64(len(frame)) < 4+uint64(metaLen) {
+		return nil, nil, fmt.Errorf("wasmo: response meta length out of bounds")
+	}
+	var res responseMeta
+	if err := json.Unmarshal(frame[4:4+metaLen], &res); err != nil {
+		return nil, nil, fmt.Errorf("wasmo: decode response meta: %w", err)
+	}
+	return &res, frame[4+metaLen:], nil
+}
+
+func (m *Mock) abortPending(gen uint64, awaiting string, current *invocation, rest []invocation) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed || m.poisoned != nil || m.generation != gen {
+		return
+	}
+	empty := ""
+	failOne := func(inv invocation) {
+		var im invocationMeta
+		if json.Unmarshal(inv.meta, &im) != nil || im.ID == "" {
+			return
+		}
+		rm, err := json.Marshal(resultMeta{
+			ID:         im.ID,
+			Registered: true,
+			Await:      &empty,
+			Error:      &functionError{Type: "Aborted", Message: "invocation aborted"},
+		})
+		if err != nil {
+			return
+		}
+		var ignored []invocation
+		_, _ = m.roundtrip(context.Background(), m.complete, &ignored, rm, nil)
+	}
+	if current != nil {
+		failOne(*current)
+	}
+	for _, inv := range rest {
+		failOne(inv)
+	}
+	if awaiting != "" {
+		cm, err := json.Marshal(resultMeta{
+			Registered:  true,
+			Await:       &empty,
+			CancelAwait: awaiting,
+		})
+		if err == nil {
+			var ignored []invocation
+			_, _ = m.roundtrip(context.Background(), m.complete, &ignored, cm, nil)
+		}
+	}
+}
+
 // exchange calls handle and then runs every Lambda invocation the module
 // announces, outside the lock, answering each with wasmo_complete until the
 // response no longer waits for one.
 func (m *Mock) exchange(ctx context.Context, meta, body []byte) (*responseMeta, []byte, error) {
 	var pending []invocation
 	m.mu.Lock()
+	gen := m.generation
 	frame, err := m.roundtrip(ctx, m.handle, &pending, meta, body)
 	m.mu.Unlock()
 	if err != nil {
 		return nil, nil, err
 	}
+	res, respBody, err := decodeFrame(frame)
+	if err != nil {
+		return nil, nil, err
+	}
+	awaiting := res.Await
+	completed := false
+	var active *invocation
+	defer func() {
+		if !completed {
+			m.abortPending(gen, awaiting, active, pending)
+		}
+	}()
 	for len(pending) > 0 {
 		inv := pending[0]
 		pending = pending[1:]
-		resMeta, payload, err := m.run(ctx, inv)
+		active = &inv
+		resObj, payload, err := m.run(ctx, inv)
+		if err != nil {
+			return nil, nil, err
+		}
+		active = nil
+		resObj.Await = &awaiting
+		resMeta, err := json.Marshal(resObj)
 		if err != nil {
 			return nil, nil, err
 		}
 		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return nil, nil, fmt.Errorf("wasmo: mock is closed")
+		}
+		if m.generation != gen {
+			m.mu.Unlock()
+			return nil, nil, fmt.Errorf("wasmo: mock was reset during invocation")
+		}
 		f, err := m.roundtrip(ctx, m.complete, &pending, resMeta, payload)
 		m.mu.Unlock()
 		if err != nil {
 			return nil, nil, err
 		}
 		if f != nil {
-			frame = f
+			res, respBody, err = decodeFrame(f)
+			if err != nil {
+				return nil, nil, err
+			}
+			awaiting = res.Await
 		}
 	}
-	metaLen := binary.BigEndian.Uint32(frame[:4])
-	var res responseMeta
-	if err := json.Unmarshal(frame[4:4+metaLen], &res); err != nil {
-		return nil, nil, fmt.Errorf("wasmo: decode response meta: %w", err)
+	if awaiting != "" {
+		pollMeta, err := json.Marshal(resultMeta{
+			Registered:  true,
+			Await:       &awaiting,
+			CancelAwait: awaiting,
+		})
+		if err != nil {
+			return nil, nil, err
+		}
+		m.mu.Lock()
+		if m.closed {
+			m.mu.Unlock()
+			return nil, nil, fmt.Errorf("wasmo: mock is closed")
+		}
+		if m.generation != gen {
+			m.mu.Unlock()
+			return nil, nil, fmt.Errorf("wasmo: mock was reset during invocation")
+		}
+		f, err := m.roundtrip(ctx, m.complete, &pending, pollMeta, nil)
+		m.mu.Unlock()
+		completed = true
+		if err != nil {
+			return nil, nil, err
+		}
+		if f != nil {
+			res, respBody, err = decodeFrame(f)
+			if err != nil {
+				return nil, nil, err
+			}
+			if res.Await == "" {
+				return res, respBody, nil
+			}
+			awaiting = res.Await
+		}
+		return nil, nil, fmt.Errorf("wasmo: invocation %s was never answered", awaiting)
 	}
-	if res.Await != "" {
-		return nil, nil, fmt.Errorf("wasmo: invocation %s was never answered", res.Await)
-	}
-	return &res, frame[4+metaLen:], nil
+	completed = true
+	return res, respBody, nil
 }
 
 func (m *Mock) roundtrip(ctx context.Context, fn api.Function, pending *[]invocation, meta, body []byte) ([]byte, error) {
+	if m.closed {
+		return nil, fmt.Errorf("wasmo: mock is closed")
+	}
+	if m.poisoned != nil {
+		return nil, fmt.Errorf("wasmo: instance poisoned by previous trap: %w", m.poisoned)
+	}
 	metaPtr, err := m.put(ctx, meta)
 	if err != nil {
 		return nil, err
 	}
 	bodyPtr, err := m.put(ctx, body)
 	if err != nil {
+		if m.free != nil {
+			_, _ = m.free.Call(ctx, uint64(metaPtr), uint64(len(meta)))
+		}
 		return nil, err
 	}
 	res, err := fn.Call(context.WithValue(ctx, queueKey{}, pending), uint64(metaPtr), uint64(len(meta)), uint64(bodyPtr), uint64(len(body)))
 	if err != nil {
+		m.poisoned = err
 		return nil, err
 	}
 	if res[0] == 0 {
@@ -247,10 +402,13 @@ func (m *Mock) roundtrip(ctx context.Context, fn api.Function, pending *[]invoca
 	ptr, length := uint32(res[0]>>32), uint32(res[0])
 	out, ok := m.module.Memory().Read(ptr, length)
 	if !ok {
-		return nil, fmt.Errorf("wasmo: response out of range")
+		rerr := fmt.Errorf("wasmo: response out of range")
+		m.poisoned = rerr
+		return nil, rerr
 	}
 	frame := append([]byte(nil), out...)
 	if _, err := m.free.Call(ctx, uint64(ptr), uint64(length)); err != nil {
+		m.poisoned = err
 		return nil, err
 	}
 	return frame, nil

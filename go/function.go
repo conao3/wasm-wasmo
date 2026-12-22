@@ -96,28 +96,36 @@ type functionError struct {
 }
 
 type resultMeta struct {
-	ID         string         `json:"id"`
-	Registered bool           `json:"registered"`
-	Error      *functionError `json:"error,omitempty"`
-	Log        string         `json:"log"`
+	ID          string         `json:"id,omitempty"`
+	Registered  bool           `json:"registered"`
+	Error       *functionError `json:"error,omitempty"`
+	Log         string         `json:"log,omitempty"`
+	Await       *string        `json:"await,omitempty"`
+	CancelAwait string         `json:"cancelAwait,omitempty"`
 }
 
 type queueKey struct{}
 
 func errorType(err error) string {
 	t := reflect.TypeOf(err)
+	if t == nil {
+		return "error"
+	}
 	if t.Kind() == reflect.Pointer {
 		t = t.Elem()
+	}
+	if t.Name() == "" {
+		return t.String()
 	}
 	return t.Name()
 }
 
-// run executes one invocation the module announced and encodes the result
-// meta and payload for wasmo_complete.
-func (m *Mock) run(ctx context.Context, inv invocation) ([]byte, []byte, error) {
+// run executes one invocation the module announced and returns the result
+// struct and payload for wasmo_complete.
+func (m *Mock) run(ctx context.Context, inv invocation) (resultMeta, []byte, error) {
 	var meta invocationMeta
 	if err := json.Unmarshal(inv.meta, &meta); err != nil {
-		return nil, nil, fmt.Errorf("wasmo: decode invocation: %w", err)
+		return resultMeta{}, nil, fmt.Errorf("wasmo: decode invocation: %w", err)
 	}
 	m.fnMu.Lock()
 	h, ok := m.functions[meta.FunctionName]
@@ -153,8 +161,7 @@ func (m *Mock) run(ctx context.Context, inv invocation) ([]byte, []byte, error) 
 		res.Log = fc.log.String()
 		fc.mu.Unlock()
 	}
-	b, err := json.Marshal(res)
-	return b, payload, err
+	return res, payload, nil
 }
 
 type panicError struct {
@@ -168,8 +175,12 @@ func (p panicError) Error() string { return p.message }
 func call(ctx context.Context, h Handler, event []byte) (out json.RawMessage, err error) {
 	defer func() {
 		if r := recover(); r != nil {
+			kind := "panic"
+			if rt := reflect.TypeOf(r); rt != nil {
+				kind = rt.String()
+			}
 			err = panicError{
-				kind:    reflect.TypeOf(r).String(),
+				kind:    kind,
 				message: fmt.Sprint(r),
 				stack:   strings.Split(strings.TrimSpace(string(debug.Stack())), "\n"),
 			}

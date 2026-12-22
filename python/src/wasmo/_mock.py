@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import io
@@ -72,6 +73,12 @@ def _header(value: str | bytes) -> str:
     return value.decode() if isinstance(value, bytes) else value
 
 
+def _decode_frame(frame: bytes) -> tuple[dict[str, Any], bytes]:
+    (meta_len,) = struct.unpack_from(">I", frame)
+    res: dict[str, Any] = json.loads(frame[4 : 4 + meta_len])
+    return res, frame[4 + meta_len :]
+
+
 class Mock:
     """An isolated in-process AWS backed by its own WebAssembly instance."""
 
@@ -79,6 +86,7 @@ class Mock:
         self._lock = threading.Lock()
         self._instance: Instance | None = None
         self._closed = False
+        self._generation = 0
         self._functions: dict[str, Handler] = {}
 
     def register_function(self, name: str, handler: Handler) -> Handler:
@@ -88,8 +96,61 @@ class Mock:
         becomes a function error. It runs outside the mock's lock, so it may call AWS through the
         same mock.
         """
-        self._functions[name] = handler
+        if not isinstance(name, str):
+            raise TypeError("wasmo: function name must be str")
+        if not callable(handler):
+            raise TypeError("wasmo: handler must be callable")
+        with self._lock:
+            self._functions[name] = handler
         return handler
+
+    def _check_alive(self, instance: Instance, gen: int) -> None:
+        if self._closed:
+            raise RuntimeError("wasmo: mock is closed")
+        if self._generation != gen or self._instance is not instance:
+            raise RuntimeError("wasmo: mock was reset during invocation")
+
+    def _abort_pending(
+        self,
+        instance: Instance,
+        gen: int,
+        active_meta: bytes | None,
+        pending: list[tuple[bytes, bytes]],
+        awaiting: str,
+    ) -> None:
+        with self._lock:
+            if (
+                self._closed
+                or self._generation != gen
+                or self._instance is not instance
+                or instance.poisoned
+            ):
+                return
+            ignored: list[tuple[bytes, bytes]] = []
+            items: list[bytes] = []
+            if active_meta is not None:
+                items.append(active_meta)
+            items.extend(m for m, _ in pending)
+            pending.clear()
+            for raw_meta in items:
+                with contextlib.suppress(BaseException):
+                    inv_id = json.loads(raw_meta).get("id")
+                    if inv_id:
+                        abort_meta = json.dumps(
+                            {
+                                "id": inv_id,
+                                "await": "",
+                                "error": {
+                                    "type": "AbortError",
+                                    "message": "invocation aborted",
+                                },
+                            }
+                        ).encode()
+                        instance.complete(abort_meta, b"", ignored)
+            if awaiting:
+                with contextlib.suppress(BaseException):
+                    cancel_meta = json.dumps({"await": "", "cancelAwait": awaiting}).encode()
+                    instance.complete(cancel_meta, b"", ignored)
 
     def fetch(
         self,
@@ -111,20 +172,46 @@ class Mock:
             if self._instance is None:
                 self._instance = Instance()
             instance = self._instance
+            gen = self._generation
+            handlers = dict(self._functions)
             frame = instance.handle(meta, body, pending)
-        while pending:
-            result, payload = run(self._functions, *pending.pop(0))
-            with self._lock:
-                answer = instance.complete(result, payload, pending)
-            frame = answer or frame
-        (meta_len,) = struct.unpack_from(">I", frame)
-        res = json.loads(frame[4 : 4 + meta_len])
-        if "await" in res:
-            raise RuntimeError(f"wasmo: invocation {res['await']} was never answered")
+        res, res_body = _decode_frame(frame)
+        awaiting: str = res.get("await") or ""
+        completed = False
+        active_meta: bytes | None = None
+        try:
+            while pending:
+                active_meta, inv_payload = pending.pop(0)
+                result_obj, payload, fatal = run(handlers, active_meta, inv_payload)
+                active_meta = None
+                with self._lock:
+                    self._check_alive(instance, gen)
+                    result_obj["await"] = "" if fatal is not None else awaiting
+                    answer = instance.complete(json.dumps(result_obj).encode(), payload, pending)
+                if fatal is not None:
+                    raise fatal
+                if answer is not None:
+                    res, res_body = _decode_frame(answer)
+                    awaiting = res.get("await") or ""
+            if awaiting:
+                with self._lock:
+                    self._check_alive(instance, gen)
+                    poll_meta = json.dumps({"await": awaiting, "cancelAwait": awaiting}).encode()
+                    answer = instance.complete(poll_meta, b"", pending)
+                completed = True
+                if answer is not None:
+                    res, res_body = _decode_frame(answer)
+                    awaiting = res.get("await") or ""
+                if awaiting:
+                    raise RuntimeError(f"wasmo: invocation {awaiting} was never answered")
+            completed = True
+        finally:
+            if not completed:
+                self._abort_pending(instance, gen, active_meta, pending, awaiting)
         out: dict[str, str] = {}
         for name, value in res["headers"]:
             out[name] = f"{out[name]}, {value}" if name in out else value
-        return Response(res["status"], out, frame[4 + meta_len :])
+        return Response(res["status"], out, res_body)
 
     def _send(self, request: AWSPreparedRequest, **_: Any) -> AWSResponse:
         headers = {k: _header(v) for k, v in request.headers.items()}
@@ -156,11 +243,13 @@ class Mock:
         with self._lock:
             if self._closed:
                 raise RuntimeError("wasmo: mock is closed")
+            self._generation += 1
             self._instance = None
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            self._generation += 1
             self._instance = None
 
     def start(self) -> None:

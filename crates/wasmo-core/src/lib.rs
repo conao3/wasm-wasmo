@@ -322,24 +322,41 @@ impl<E: Env> Emulator<E> {
                 ));
             }
         };
+        let await_token = result.await_token.clone();
+        let cancel_await = result.cancel_await.clone();
         let id = result.id.clone();
-        let li = self.lambda_index()?;
-        let (account, region, endpoint) = lambda_mut(&mut self.services[li]).scope(&id)?;
-        let mut ctx = Ctx::new(account, region, endpoint.clone(), &mut self.env);
-        let Completion {
-            response,
-            sqs_deletes,
-        } = lambda_mut(&mut self.services[li]).complete(&mut ctx, result);
-        let fx = ctx.effects();
-        for delete in sqs_deletes {
-            self.delete_messages(&delete.queue_arn, &delete.receipt_handles, &endpoint);
+        let mut ran = false;
+        if !id.is_empty()
+            && let Some(li) = self.lambda_index()
+            && let Some((account, region, endpoint)) = lambda_mut(&mut self.services[li]).scope(&id)
+        {
+            ran = true;
+            let mut ctx = Ctx::new(account, region, endpoint.clone(), &mut self.env);
+            let Completion {
+                response,
+                sqs_deletes,
+            } = lambda_mut(&mut self.services[li]).complete(&mut ctx, result);
+            let fx = ctx.effects();
+            for delete in sqs_deletes {
+                self.delete_messages(&delete.queue_arn, &delete.receipt_handles, &endpoint);
+            }
+            self.absorb(li, fx);
+            if let Some(r) = response {
+                self.settled.push_back((id, Settlement::Output(r)));
+            }
+            self.settle_all(&endpoint);
         }
-        self.absorb(li, fx);
-        if let Some(r) = response {
-            self.settled.push_back((id, Settlement::Output(r)));
+        let out = match await_token.as_deref() {
+            Some("") => None,
+            Some(token) => self.take_ready(token),
+            None if ran => (!self.ready.is_empty()).then(|| self.ready.remove(0).1),
+            None => None,
+        };
+        if let Some(cancel) = cancel_await.as_deref().filter(|s| !s.is_empty()) {
+            self.waiters.remove(cancel);
+            self.ready.retain(|(t, _)| t != cancel);
         }
-        self.settle_all(&endpoint);
-        (!self.ready.is_empty()).then(|| self.ready.remove(0).1)
+        out
     }
 
     fn take_ready(&mut self, token: &str) -> Option<Response> {

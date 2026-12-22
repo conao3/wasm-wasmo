@@ -4,8 +4,11 @@ module Wasmo
   # An isolated in-process AWS.
   class Mock
     def initialize
+      @lock = Mutex.new
       @instance = Instance.new
       @functions = {}
+      @closed = false
+      @generation = 0
     end
 
     # Binds the block to every invocation of the Lambda function named +name+.
@@ -13,9 +16,10 @@ module Wasmo
     # JSON-serializable response; an exception becomes a function error. It
     # runs outside the mock's lock, so it may call AWS through the same mock.
     def register_function(name, &handler)
+      raise ArgumentError, "wasmo: register_function needs a name" if name.nil?
       raise ArgumentError, "wasmo: register_function needs a block" unless handler
 
-      @functions[name] = handler
+      @lock.synchronize { @functions[name] = handler }
     end
 
     # Client options that send requests to this mock.
@@ -36,15 +40,24 @@ module Wasmo
 
     # Drops all state.
     def reset
-      raise ClosedError, "wasmo: mock is closed" if @instance.closed?
+      old = @lock.synchronize do
+        raise ClosedError, "wasmo: mock is closed" if @closed
 
-      old = @instance
-      @instance = Instance.new
-      old.close
+        @generation += 1
+        prev = @instance
+        @instance = Instance.new
+        prev
+      end
+      old.close(Error.new("wasmo: mock was reset during invocation"))
     end
 
     def close
-      @instance.close
+      inst = @lock.synchronize do
+        @closed = true
+        @generation += 1
+        @instance
+      end
+      inst.close
     end
 
     Response = Struct.new(:status, :headers, :body)
@@ -52,14 +65,34 @@ module Wasmo
     # Sends one raw HTTP request to the mock. Response headers are pairs in
     # wire order.
     def request(method, url, headers = [], body = "")
-      pairs = headers.map { |k, v| [k.to_s.downcase, v.to_s] }
-      pairs << ["host", host(URI(url))] unless pairs.any? { |k, _| k == "host" }
-      meta = JSON.generate({ method: method, url: url, headers: pairs })
-      res, data = @instance.roundtrip(meta, body.b, @functions)
+      meta = build_meta(method, url, headers)
+      instance, gen, functions = snapshot
+      res, data = instance.roundtrip(meta, body.b, functions) { check_alive!(instance, gen) }
       Response.new(res["status"], res["headers"], data)
     end
 
     private
+
+    def snapshot
+      @lock.synchronize do
+        raise ClosedError, "wasmo: mock is closed" if @closed
+
+        [@instance, @generation, @functions.dup]
+      end
+    end
+
+    def check_alive!(instance, gen)
+      @lock.synchronize do
+        raise ClosedError, "wasmo: mock is closed" if @closed
+        raise Error, "wasmo: mock was reset during invocation" if @generation != gen || !@instance.equal?(instance)
+      end
+    end
+
+    def build_meta(method, url, headers)
+      pairs = headers.map { |k, v| [k.to_s.downcase, v.to_s] }
+      pairs << ["host", host(URI(url))] unless pairs.any? { |k, _| k == "host" }
+      JSON.generate({ method: method, url: url, headers: pairs })
+    end
 
     def host(uri)
       uri.port == uri.default_port ? uri.host : "#{uri.host}:#{uri.port}"

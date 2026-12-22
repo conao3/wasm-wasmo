@@ -125,6 +125,9 @@ final class Json {
                 sb.append(c);
                 continue;
             }
+            if (pos >= src.length()) {
+                throw error("unterminated escape");
+            }
             char e = src.charAt(pos++);
             switch (e) {
                 case '"', '\\', '/' -> sb.append(e);
@@ -134,12 +137,36 @@ final class Json {
                 case 'r' -> sb.append('\r');
                 case 't' -> sb.append('\t');
                 case 'u' -> {
-                    sb.append((char) Integer.parseInt(src.substring(pos, pos + 4), 16));
+                    if (pos + 4 > src.length()) {
+                        throw error("incomplete unicode escape");
+                    }
+                    int code = 0;
+                    for (int i = 0; i < 4; i++) {
+                        int d = hexDigit(src.charAt(pos + i));
+                        if (d < 0) {
+                            throw error("invalid unicode escape");
+                        }
+                        code = (code << 4) | d;
+                    }
+                    sb.append((char) code);
                     pos += 4;
                 }
                 default -> throw error("invalid escape");
             }
         }
+    }
+
+    private static int hexDigit(char c) {
+        if (c >= '0' && c <= '9') {
+            return c - '0';
+        }
+        if (c >= 'a' && c <= 'f') {
+            return 10 + (c - 'a');
+        }
+        if (c >= 'A' && c <= 'F') {
+            return 10 + (c - 'A');
+        }
+        return -1;
     }
 
     private Number number() {

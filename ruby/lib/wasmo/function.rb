@@ -45,20 +45,24 @@ module Wasmo
 
   # Runs the invocations the module announces through its invoke import.
   module Function
+    FATAL_EXCEPTIONS = [SignalException, SystemExit, NoMemoryError].freeze
+
     def self.run(functions, meta_json, payload)
       meta = JSON.parse(meta_json)
       handler = functions[meta["functionName"]]
-      return [JSON.generate({ id: meta["id"], registered: false }), ""] if handler.nil?
+      return [{ id: meta["id"], registered: false }, "", nil] if handler.nil?
 
       context = FunctionContext.new(meta)
-      result, body = answer(handler, payload, context)
-      [JSON.generate({ id: meta["id"], **result, log: context.log_text }), body]
+      result, body, fatal = answer(handler, payload, context)
+      [{ id: meta["id"], **result, log: context.log_text }, body, fatal]
     end
 
     def self.answer(handler, payload, context)
-      [{}, JSON.generate(handler.call(JSON.parse(payload), context))]
-    rescue StandardError => e
-      [{ error: { type: e.class.name, message: e.message, stackTrace: e.backtrace || [] } }, ""]
+      [{}, JSON.generate(handler.call(JSON.parse(payload), context)), nil]
+    rescue Exception => e # rubocop:disable Lint/RescueException
+      err = { type: e.class.name, message: e.message, stackTrace: e.backtrace || [] }
+      fatal = FATAL_EXCEPTIONS.any? { |klass| e.is_a?(klass) } ? e : nil
+      [{ error: err }, "", fatal]
     end
   end
 end

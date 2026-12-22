@@ -39,6 +39,8 @@ public sealed class WasmoMock : IDisposable
     private readonly ConcurrentDictionary<string, Func<string, FunctionContext, Task<string?>>> _functions = new();
     private readonly Handler _handler;
     private bool _disposed;
+    private long _generation;
+    private Exception? _poisoned;
 
     private WasmoMock()
     {
@@ -80,13 +82,18 @@ public sealed class WasmoMock : IDisposable
     /// </summary>
     public void RegisterFunction(string name, Func<string, FunctionContext, string?> handler)
     {
+        ArgumentNullException.ThrowIfNull(name);
         ArgumentNullException.ThrowIfNull(handler);
         _functions[name] = (e, c) => Task.FromResult(handler(e, c));
     }
 
     /// <inheritdoc cref="RegisterFunction(string, Func{string, FunctionContext, string})"/>
-    public void RegisterFunction(string name, Func<string, FunctionContext, Task<string?>> handler) =>
+    public void RegisterFunction(string name, Func<string, FunctionContext, Task<string?>> handler)
+    {
+        ArgumentNullException.ThrowIfNull(name);
+        ArgumentNullException.ThrowIfNull(handler);
         _functions[name] = handler;
+    }
 
     /// <summary>Releases the WebAssembly instance. Later requests throw.</summary>
     public void Dispose()
@@ -98,29 +105,82 @@ public sealed class WasmoMock : IDisposable
                 return;
             }
             _disposed = true;
+            _generation++;
             _store.Dispose();
         }
+    }
+
+    private static string AwaitToken(byte[] frame)
+    {
+        using var doc = JsonDocument.Parse(frame.AsMemory(4, MetaLength(frame)));
+        return doc.RootElement.TryGetProperty("await", out var id) ? id.GetString() ?? "" : "";
     }
 
     internal async Task<byte[]> ExchangeAsync(byte[] meta, byte[] body, bool blocking)
     {
         var pending = new Queue<Invocation>();
-        var frame = Call(_handle, pending, meta, body)!;
-        while (pending.TryDequeue(out var invocation))
+        var (gen, frame) = StartHandle(pending, meta, body);
+        var awaiting = AwaitToken(frame);
+        var completed = false;
+        Invocation? active = null;
+        try
         {
-            var run = RunAsync(invocation);
-            var (resultMeta, payload) = blocking ? run.GetAwaiter().GetResult() : await run.ConfigureAwait(false);
-            frame = Call(_complete, pending, resultMeta, payload) ?? frame;
+            while (pending.TryDequeue(out var invocation))
+            {
+                active = invocation;
+                var run = RunAsync(invocation, awaiting);
+                var (resultMeta, payload) = blocking ? run.GetAwaiter().GetResult() : await run.ConfigureAwait(false);
+                active = null;
+                var answer = CompleteStep(gen, pending, resultMeta, payload);
+                if (answer is not null)
+                {
+                    frame = answer;
+                    awaiting = AwaitToken(frame);
+                }
+            }
+            if (!string.IsNullOrEmpty(awaiting))
+            {
+                var pollMeta = EncodeCancelOrPoll(awaiting, awaiting);
+                var answer = CompleteStep(gen, pending, pollMeta, []);
+                completed = true;
+                if (answer is not null)
+                {
+                    frame = answer;
+                    awaiting = AwaitToken(frame);
+                }
+                if (!string.IsNullOrEmpty(awaiting))
+                {
+                    throw new InvalidOperationException($"wasmo: invocation {awaiting} was never answered");
+                }
+            }
+            completed = true;
+            return frame;
         }
-        using var doc = JsonDocument.Parse(frame.AsMemory(4, MetaLength(frame)));
-        if (doc.RootElement.TryGetProperty("await", out var id))
+        finally
         {
-            throw new InvalidOperationException($"wasmo: invocation {id.GetString()} was never answered");
+            if (!completed)
+            {
+                AbortPending(gen, awaiting, active, pending);
+            }
         }
-        return frame;
     }
 
-    private async Task<(byte[] Meta, byte[] Payload)> RunAsync(Invocation invocation)
+    private static byte[] EncodeCancelOrPoll(string awaiting, string cancelAwait)
+    {
+        using var buffer = new MemoryStream();
+        using var json = new Utf8JsonWriter(buffer);
+        json.WriteStartObject();
+        json.WriteString("await", awaiting);
+        if (!string.IsNullOrEmpty(cancelAwait))
+        {
+            json.WriteString("cancelAwait", cancelAwait);
+        }
+        json.WriteEndObject();
+        json.Flush();
+        return buffer.ToArray();
+    }
+
+    private async Task<(byte[] Meta, byte[] Payload)> RunAsync(Invocation invocation, string awaiting)
     {
         using var doc = JsonDocument.Parse(invocation.Meta);
         var meta = doc.RootElement;
@@ -129,6 +189,7 @@ public sealed class WasmoMock : IDisposable
         using var json = new Utf8JsonWriter(buffer);
         json.WriteStartObject();
         json.WriteString("id", id);
+        json.WriteString("await", awaiting);
         byte[] payload = [];
         if (!_functions.TryGetValue(meta.GetProperty("functionName").GetString()!, out var handler))
         {
@@ -164,41 +225,192 @@ public sealed class WasmoMock : IDisposable
         return (buffer.ToArray(), payload);
     }
 
-    private byte[]? Call(Func<int, int, int, int, long> fn, Queue<Invocation> pending, ReadOnlySpan<byte> meta, ReadOnlySpan<byte> body)
+    private (long Generation, byte[] Frame) StartHandle(Queue<Invocation> pending, ReadOnlySpan<byte> meta, ReadOnlySpan<byte> body)
     {
         lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            var metaPtr = Put(meta);
-            var bodyPtr = Put(body);
-            s_current = pending;
-            ulong res;
+            EnsureOpen(-1);
+            var gen = _generation;
+            return (gen, CallLocked(_handle, pending, meta, body)!);
+        }
+    }
+
+    private byte[]? CompleteStep(long expectedGen, Queue<Invocation> pending, ReadOnlySpan<byte> meta, ReadOnlySpan<byte> body)
+    {
+        lock (_gate)
+        {
+            EnsureOpen(expectedGen);
+            return CallLocked(_complete, pending, meta, body);
+        }
+    }
+
+    private void AbortPending(long expectedGen, string awaiting, Invocation? active, Queue<Invocation> pending)
+    {
+        lock (_gate)
+        {
+            if (_disposed || _poisoned is not null || _generation != expectedGen)
+            {
+                return;
+            }
+            var ignored = new Queue<Invocation>();
+            if (active is not null)
+            {
+                AbortOne(active, ignored);
+            }
+            while (pending.TryDequeue(out var inv))
+            {
+                AbortOne(inv, ignored);
+            }
+            if (!string.IsNullOrEmpty(awaiting))
+            {
+                try
+                {
+                    CallLocked(_complete, ignored, EncodeCancelOrPoll("", awaiting), []);
+                }
+#pragma warning disable CA1031
+                catch (Exception)
+#pragma warning restore CA1031
+                {
+                }
+            }
+        }
+    }
+
+    private void AbortOne(Invocation inv, Queue<Invocation> ignored)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(inv.Meta);
+            if (!doc.RootElement.TryGetProperty("id", out var idProp))
+            {
+                return;
+            }
+            var id = idProp.GetString();
+            if (string.IsNullOrEmpty(id))
+            {
+                return;
+            }
+            using var buffer = new MemoryStream();
+            using var json = new Utf8JsonWriter(buffer);
+            json.WriteStartObject();
+            json.WriteString("id", id);
+            json.WriteString("await", "");
+            json.WriteStartObject("error");
+            json.WriteString("type", "Aborted");
+            json.WriteString("message", "invocation aborted");
+            json.WriteEndObject();
+            json.WriteEndObject();
+            json.Flush();
+            CallLocked(_complete, ignored, buffer.ToArray(), []);
+        }
+#pragma warning disable CA1031
+        catch (Exception)
+#pragma warning restore CA1031
+        {
+        }
+    }
+
+    private void EnsureOpen(long expectedGen)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (expectedGen >= 0 && _generation != expectedGen)
+        {
+            throw new InvalidOperationException("wasmo: mock was reset during invocation");
+        }
+        if (_poisoned is not null)
+        {
+            throw new InvalidOperationException($"wasmo: instance poisoned by previous trap: {_poisoned.Message}", _poisoned);
+        }
+    }
+
+    private byte[]? CallLocked(Func<int, int, int, int, long> fn, Queue<Invocation> pending, ReadOnlySpan<byte> meta, ReadOnlySpan<byte> body)
+    {
+        var metaPtr = Put(meta);
+        int bodyPtr;
+        try
+        {
+            bodyPtr = Put(body);
+        }
+        catch (Exception ex)
+        {
             try
             {
-                res = (ulong)fn(metaPtr, meta.Length, bodyPtr, body.Length);
+                _free(metaPtr, meta.Length);
             }
-            finally
+#pragma warning disable CA1031
+            catch (Exception)
+#pragma warning restore CA1031
             {
-                s_current = null;
             }
-            if (res == 0)
-            {
-                return null;
-            }
-            var ptr = (int)(res >> 32);
-            var len = (int)(uint)res;
+            _poisoned ??= ex;
+            throw;
+        }
+        s_current = pending;
+        ulong res;
+        try
+        {
+            res = (ulong)fn(metaPtr, meta.Length, bodyPtr, body.Length);
+        }
+        catch (Exception ex)
+        {
+            _poisoned ??= ex;
+            throw;
+        }
+        finally
+        {
+            s_current = null;
+        }
+        if (res == 0)
+        {
+            return null;
+        }
+        var ptr = (int)(res >> 32);
+        var len = (int)(uint)res;
+        try
+        {
             var frame = _memory.GetSpan((uint)ptr, len).ToArray();
             _free(ptr, len);
             return frame;
+        }
+        catch (Exception ex)
+        {
+            _poisoned ??= ex;
+            throw;
         }
     }
 
     private int Put(ReadOnlySpan<byte> data)
     {
-        var ptr = _alloc(data.Length);
+        int ptr;
+        try
+        {
+            ptr = _alloc(data.Length);
+        }
+        catch (Exception ex)
+        {
+            _poisoned ??= ex;
+            throw;
+        }
         if (data.Length > 0)
         {
-            data.CopyTo(_memory.GetSpan((uint)ptr, data.Length));
+            try
+            {
+                data.CopyTo(_memory.GetSpan((uint)ptr, data.Length));
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    _free(ptr, data.Length);
+                }
+#pragma warning disable CA1031
+                catch (Exception)
+#pragma warning restore CA1031
+                {
+                }
+                _poisoned ??= ex;
+                throw;
+            }
         }
         return ptr;
     }

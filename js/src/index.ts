@@ -90,6 +90,21 @@ interface Queue {
   current: Invocation[] | undefined;
 }
 
+interface InstanceState {
+  exports: Exports;
+  generation: number;
+  poisoned?: unknown;
+}
+
+interface DecodedFrame {
+  res: {
+    await?: string;
+    status: number;
+    headers: [string, string][];
+  };
+  body: Uint8Array;
+}
+
 let compiled: Promise<WebAssembly.Module> | undefined;
 
 function compile(): Promise<WebAssembly.Module> {
@@ -208,27 +223,77 @@ async function readBody(body: unknown): Promise<Uint8Array> {
   throw new TypeError(`wasmo: unsupported request body ${Object.prototype.toString.call(body)}`);
 }
 
-function put(ex: Exports, data: Uint8Array): number {
-  const ptr = ex.wasmo_alloc(data.length) >>> 0;
-  if (data.length > 0) new Uint8Array(ex.memory.buffer, ptr, data.length).set(data);
+function poisonedError(cause: unknown): Error {
+  const msg = cause instanceof Error ? cause.message : String(cause);
+  return new Error(`wasmo: instance poisoned by previous trap: ${msg}`);
+}
+
+function put(state: InstanceState, data: Uint8Array): number {
+  const ex = state.exports;
+  let ptr: number;
+  try {
+    ptr = ex.wasmo_alloc(data.length) >>> 0;
+  } catch (e) {
+    state.poisoned ??= e;
+    throw e;
+  }
+  if (data.length > 0) {
+    try {
+      new Uint8Array(ex.memory.buffer, ptr, data.length).set(data);
+    } catch (e) {
+      try {
+        ex.wasmo_free(ptr, data.length);
+      } catch {
+        // ignore secondary trap during cleanup
+      }
+      state.poisoned ??= e;
+      throw e;
+    }
+  }
   return ptr;
 }
 
 function roundtrip(
-  ex: Exports,
+  state: InstanceState,
   fn: (a: number, b: number, c: number, d: number) => bigint,
   meta: Uint8Array,
   body: Uint8Array,
 ): Uint8Array | undefined {
-  const metaPtr = put(ex, meta);
-  const bodyPtr = put(ex, body);
-  const res = fn(metaPtr, meta.length, bodyPtr, body.length);
-  if (res === 0n) return undefined;
-  const ptr = Number(res >> 32n);
-  const len = Number(res & 0xffffffffn);
-  const frame = new Uint8Array(ex.memory.buffer, ptr, len).slice();
-  ex.wasmo_free(ptr, len);
-  return frame;
+  if (state.poisoned !== undefined) throw poisonedError(state.poisoned);
+  const ex = state.exports;
+  const metaPtr = put(state, meta);
+  let bodyPtr: number;
+  try {
+    bodyPtr = put(state, body);
+  } catch (e) {
+    try {
+      ex.wasmo_free(metaPtr, meta.length);
+    } catch {
+      // ignore secondary trap during cleanup
+    }
+    state.poisoned ??= e;
+    throw e;
+  }
+  let res: bigint;
+  try {
+    res = fn(metaPtr, meta.length, bodyPtr, body.length);
+    if (res === 0n) return undefined;
+    const ptr = Number(res >> 32n);
+    const len = Number(res & 0xffffffffn);
+    const frame = new Uint8Array(ex.memory.buffer, ptr, len).slice();
+    ex.wasmo_free(ptr, len);
+    return frame;
+  } catch (e) {
+    state.poisoned ??= e;
+    throw e;
+  }
+}
+
+function decodeFrame(frame: Uint8Array): DecodedFrame {
+  const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
+  const metaLen = view.getUint32(0);
+  const res = JSON.parse(decoder.decode(frame.subarray(4, 4 + metaLen))) as DecodedFrame["res"];
+  return { res, body: frame.subarray(4 + metaLen) };
 }
 
 function responseBody(bytes: Uint8Array): Readable {
@@ -263,11 +328,11 @@ function parseClientContext(raw: string | undefined): unknown {
 async function run(
   handlers: Map<string, FunctionHandler>,
   inv: Invocation,
-): Promise<[Uint8Array, Uint8Array]> {
+): Promise<[Record<string, unknown>, Uint8Array]> {
   const meta = JSON.parse(decoder.decode(inv.meta)) as InvocationMeta;
   const handler = handlers.get(meta.functionName);
   const empty = new Uint8Array(0);
-  if (!handler) return [encoder.encode(JSON.stringify({ id: meta.id, registered: false })), empty];
+  if (!handler) return [{ id: meta.id, registered: false }, empty];
   const lines: string[] = [];
   const context: FunctionContext = {
     functionName: meta.functionName,
@@ -287,12 +352,9 @@ async function run(
   try {
     const event: unknown = JSON.parse(decoder.decode(inv.payload));
     const out: unknown = await handler(event, context);
-    return [
-      encoder.encode(JSON.stringify({ id: meta.id, log: log() })),
-      encoder.encode(JSON.stringify(out ?? null)),
-    ];
+    return [{ id: meta.id, log: log() }, encoder.encode(JSON.stringify(out ?? null))];
   } catch (e) {
-    return [encoder.encode(JSON.stringify({ id: meta.id, error: errorOf(e), log: log() })), empty];
+    return [{ id: meta.id, error: errorOf(e), log: log() }, empty];
   }
 }
 
@@ -304,18 +366,19 @@ function abortError(signal: { reason?: unknown }): Error {
 }
 
 export function mockAws(): WasmoMock {
-  let instance: Exports | undefined;
+  let instance: InstanceState | undefined;
   let closed = false;
+  let generation = 0;
   const queue: Queue = { current: undefined };
   const handlers = new Map<string, FunctionHandler>();
   compile().catch(() => {});
 
-  async function exportsFor(): Promise<Exports> {
+  async function instanceFor(): Promise<InstanceState> {
     if (closed) throw new Error("wasmo: mock is closed");
     if (instance) return instance;
     const module = await compile();
     if (closed) throw new Error("wasmo: mock is closed");
-    instance ??= instantiate(module, queue);
+    instance ??= { exports: instantiate(module, queue), generation };
     return instance;
   }
 
@@ -341,40 +404,125 @@ export function mockAws(): WasmoMock {
       const meta = encoder.encode(
         JSON.stringify({ method: request.method, url: requestUrl(request), headers }),
       );
-      const ex = await exportsFor();
+      const state = await instanceFor();
+      const gen = state.generation;
       if (signal?.aborted) throw abortError(signal as { reason?: unknown });
       const pending: Invocation[] = [];
-      const call = (fn: Exports["wasmo_handle"], m: Uint8Array, b: Uint8Array) => {
-        queue.current = pending;
+      const call = (
+        fn: Exports["wasmo_handle"],
+        m: Uint8Array,
+        b: Uint8Array,
+        q: Invocation[] = pending,
+      ) => {
+        queue.current = q;
         try {
-          return roundtrip(ex, fn, m, b);
+          return roundtrip(state, fn, m, b);
         } finally {
           queue.current = undefined;
         }
       };
-      let frame = call(ex.wasmo_handle, meta, body)!;
-      while (pending.length > 0) {
-        const [resMeta, payload] = await run(handlers, pending.shift()!);
-        frame = call(ex.wasmo_complete, resMeta, payload) ?? frame;
-      }
-      const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
-      const metaLen = view.getUint32(0);
-      const res = JSON.parse(decoder.decode(frame.subarray(4, 4 + metaLen))) as {
-        await?: string;
-        status: number;
-        headers: [string, string][];
+      const checkAlive = () => {
+        if (closed) throw new Error("wasmo: mock is closed");
+        if (generation !== gen || instance !== state) {
+          throw new Error("wasmo: mock was reset during invocation");
+        }
       };
-      if (res.await) throw new Error(`wasmo: invocation ${res.await} was never answered`);
+      let decoded = decodeFrame(call(state.exports.wasmo_handle, meta, body)!);
+      let awaiting = decoded.res.await ?? "";
+      let completed = false;
+      let active: Invocation | undefined;
+      const empty = new Uint8Array(0);
+      try {
+        while (pending.length > 0) {
+          if (signal?.aborted) throw abortError(signal as { reason?: unknown });
+          active = pending.shift()!;
+          const [resObj, payload] = await run(handlers, active);
+          active = undefined;
+          checkAlive();
+          if (signal?.aborted) throw abortError(signal as { reason?: unknown });
+          resObj.await = awaiting;
+          const answer = call(
+            state.exports.wasmo_complete,
+            encoder.encode(JSON.stringify(resObj)),
+            payload,
+          );
+          if (answer) {
+            decoded = decodeFrame(answer);
+            awaiting = decoded.res.await ?? "";
+          }
+        }
+        if (awaiting !== "") {
+          checkAlive();
+          const answer = call(
+            state.exports.wasmo_complete,
+            encoder.encode(JSON.stringify({ await: awaiting, cancelAwait: awaiting })),
+            empty,
+          );
+          completed = true;
+          if (answer) {
+            decoded = decodeFrame(answer);
+            awaiting = decoded.res.await ?? "";
+          }
+          if (awaiting !== "") {
+            throw new Error(`wasmo: invocation ${awaiting} was never answered`);
+          }
+        }
+        completed = true;
+      } finally {
+        if (
+          !completed &&
+          !closed &&
+          generation === gen &&
+          instance === state &&
+          state.poisoned === undefined
+        ) {
+          const ignored: Invocation[] = [];
+          const failInv = (inv: Invocation) => {
+            try {
+              const im = JSON.parse(decoder.decode(inv.meta)) as { id?: string };
+              if (!im.id) return;
+              call(
+                state.exports.wasmo_complete,
+                encoder.encode(
+                  JSON.stringify({
+                    id: im.id,
+                    await: "",
+                    error: { type: "AbortError", message: "invocation aborted" },
+                  }),
+                ),
+                empty,
+                ignored,
+              );
+            } catch {
+              // ignore secondary errors during abort cleanup
+            }
+          };
+          if (active) failInv(active);
+          while (pending.length > 0) failInv(pending.shift()!);
+          if (awaiting !== "") {
+            try {
+              call(
+                state.exports.wasmo_complete,
+                encoder.encode(JSON.stringify({ await: "", cancelAwait: awaiting })),
+                empty,
+                ignored,
+              );
+            } catch {
+              // ignore secondary errors during abort cleanup
+            }
+          }
+        }
+      }
       const resHeaders: HeaderBag = {};
-      for (const [k, v] of res.headers) {
+      for (const [k, v] of decoded.res.headers) {
         const name = k.toLowerCase();
         resHeaders[name] = name in resHeaders ? `${resHeaders[name]}, ${v}` : v;
       }
       return {
         response: {
-          statusCode: res.status,
+          statusCode: decoded.res.status,
           headers: resHeaders,
-          body: responseBody(frame.subarray(4 + metaLen)),
+          body: responseBody(decoded.body),
         },
       };
     },
@@ -396,10 +544,12 @@ export function mockAws(): WasmoMock {
     },
     reset() {
       if (closed) throw new Error("wasmo: mock is closed");
+      generation += 1;
       instance = undefined;
     },
     close() {
       closed = true;
+      generation += 1;
       instance = undefined;
     },
   };

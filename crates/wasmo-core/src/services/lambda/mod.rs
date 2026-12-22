@@ -22,6 +22,7 @@ pub use esm::{Batch, Poll};
 /// A host's answer to an invocation, read from the `wasmo_complete` meta.
 #[derive(Debug, Clone, Deserialize)]
 pub struct InvokeResult {
+    #[serde(default)]
     pub id: String,
     #[serde(default = "registered")]
     pub registered: bool,
@@ -29,6 +30,10 @@ pub struct InvokeResult {
     pub error: Option<FunctionError>,
     #[serde(default)]
     pub log: String,
+    #[serde(default, rename = "await")]
+    pub await_token: Option<String>,
+    #[serde(default, rename = "cancelAwait")]
+    pub cancel_await: Option<String>,
     #[serde(skip)]
     pub payload: Vec<u8>,
 }

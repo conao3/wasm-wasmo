@@ -21,6 +21,7 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
@@ -45,15 +46,23 @@ public final class Wasmo implements SdkHttpClient {
     private static final AwsCredentialsProvider CREDENTIALS =
             StaticCredentialsProvider.create(AwsBasicCredentials.create("test", "test"));
 
-    private final Instance instance;
-    private final Memory memory;
-    private final ExportFunction alloc;
-    private final ExportFunction free;
-    private final ExportFunction handle;
-    private final ExportFunction complete;
+    private Instance instance;
+    private Memory memory;
+    private ExportFunction alloc;
+    private ExportFunction free;
+    private ExportFunction handle;
+    private ExportFunction complete;
     private final Map<String, FunctionHandler> functions = new ConcurrentHashMap<>();
     private Deque<byte[][]> current;
     private boolean closed;
+    private long generation;
+    private Throwable poisoned;
+
+    private record DecodedFrame(Map<String, Object> res, byte[] frame, int bodyOffset) {}
+
+    private record RunOutcome(byte[] meta, byte[] payload, Error fatal) {}
+
+    private record InitialFrame(long generation, byte[] frame) {}
 
     private Wasmo() {
         instance =
@@ -121,6 +130,8 @@ public final class Wasmo implements SdkHttpClient {
      * through the same mock.
      */
     public void registerFunction(String name, FunctionHandler handler) {
+        Objects.requireNonNull(name, "name");
+        Objects.requireNonNull(handler, "handler");
         functions.put(name, handler);
     }
 
@@ -144,6 +155,14 @@ public final class Wasmo implements SdkHttpClient {
     @Override
     public synchronized void close() {
         closed = true;
+        generation++;
+        current = null;
+        instance = null;
+        memory = null;
+        alloc = null;
+        free = null;
+        handle = null;
+        complete = null;
     }
 
     @Override
@@ -159,6 +178,72 @@ public final class Wasmo implements SdkHttpClient {
         };
     }
 
+    private static DecodedFrame decodeFrame(byte[] frame) {
+        var buf = ByteBuffer.wrap(frame);
+        int metaLen = buf.getInt();
+        var res = Json.parseObject(new String(frame, 4, metaLen, StandardCharsets.UTF_8));
+        return new DecodedFrame(res, frame, 4 + metaLen);
+    }
+
+    private synchronized InitialFrame startHandle(
+            Deque<byte[][]> pending, byte[] meta, byte[] body) {
+        ensureOpen(-1);
+        long gen = generation;
+        return new InitialFrame(gen, roundtripLocked(handle, pending, meta, body));
+    }
+
+    private synchronized byte[] completeStep(
+            long expectedGen, Deque<byte[][]> pending, byte[] meta, byte[] body) {
+        ensureOpen(expectedGen);
+        return roundtripLocked(complete, pending, meta, body);
+    }
+
+    private synchronized void abortPending(
+            long expectedGen, String awaiting, byte[][] active, Deque<byte[][]> pending) {
+        if (closed || poisoned != null || generation != expectedGen) {
+            return;
+        }
+        var ignored = new ArrayDeque<byte[][]>();
+        if (active != null) {
+            abortOne(active, ignored);
+        }
+        while (!pending.isEmpty()) {
+            abortOne(pending.poll(), ignored);
+        }
+        if (awaiting != null && !awaiting.isEmpty()) {
+            var sb = new StringBuilder("{\"await\":\"\",\"cancelAwait\":");
+            Json.quote(sb, awaiting);
+            sb.append('}');
+            try {
+                roundtripLocked(
+                        complete,
+                        ignored,
+                        sb.toString().getBytes(StandardCharsets.UTF_8),
+                        new byte[0]);
+            } catch (Throwable ignoredErr) {
+                // ignore secondary error during abort cleanup
+            }
+        }
+    }
+
+    private void abortOne(byte[][] inv, Deque<byte[][]> ignored) {
+        try {
+            var im = Json.parseObject(new String(inv[0], StandardCharsets.UTF_8));
+            var id = (String) im.get("id");
+            if (id == null || id.isEmpty()) {
+                return;
+            }
+            var sb = new StringBuilder("{\"id\":");
+            Json.quote(sb, id);
+            sb.append(
+                    ",\"await\":\"\",\"error\":{\"type\":\"Aborted\",\"message\":\"invocation aborted\"}}");
+            roundtripLocked(
+                    complete, ignored, sb.toString().getBytes(StandardCharsets.UTF_8), new byte[0]);
+        } catch (Throwable ignoredErr) {
+            // ignore secondary error during abort cleanup
+        }
+    }
+
     private HttpExecuteResponse execute(HttpExecuteRequest request) throws IOException {
         var http = request.httpRequest();
         byte[] body;
@@ -171,29 +256,69 @@ public final class Wasmo implements SdkHttpClient {
         }
         var meta = encodeMeta(http).getBytes(StandardCharsets.UTF_8);
         var pending = new ArrayDeque<byte[][]>();
-        var frame = roundtrip(handle, pending, meta, body);
-        while (!pending.isEmpty()) {
-            var result = run(pending.poll());
-            var answer = roundtrip(complete, pending, result[0], result[1]);
-            if (answer != null) {
-                frame = answer;
+        var initial = startHandle(pending, meta, body);
+        long gen = initial.generation();
+        var decoded = decodeFrame(initial.frame());
+        var awaiting = (String) decoded.res().getOrDefault("await", "");
+        if (awaiting == null) {
+            awaiting = "";
+        }
+        boolean completed = false;
+        byte[][] active = null;
+        try {
+            while (!pending.isEmpty()) {
+                active = pending.poll();
+                var outcome = run(active, awaiting);
+                active = null;
+                var answer = completeStep(gen, pending, outcome.meta(), outcome.payload());
+                if (answer != null) {
+                    decoded = decodeFrame(answer);
+                    var nextAwait = (String) decoded.res().get("await");
+                    awaiting = nextAwait == null ? "" : nextAwait;
+                }
+                if (outcome.fatal() != null) {
+                    throw outcome.fatal();
+                }
+            }
+            if (!awaiting.isEmpty()) {
+                var poll = new StringBuilder("{\"await\":");
+                Json.quote(poll, awaiting);
+                poll.append(",\"cancelAwait\":");
+                Json.quote(poll, awaiting);
+                poll.append('}');
+                var answer =
+                        completeStep(
+                                gen,
+                                pending,
+                                poll.toString().getBytes(StandardCharsets.UTF_8),
+                                new byte[0]);
+                completed = true;
+                if (answer != null) {
+                    decoded = decodeFrame(answer);
+                    var nextAwait = (String) decoded.res().get("await");
+                    awaiting = nextAwait == null ? "" : nextAwait;
+                }
+                if (!awaiting.isEmpty()) {
+                    throw new IllegalStateException(
+                            "wasmo: invocation " + awaiting + " was never answered");
+                }
+            }
+            completed = true;
+        } finally {
+            if (!completed) {
+                abortPending(gen, awaiting, active, pending);
             }
         }
 
-        var buf = ByteBuffer.wrap(frame);
-        int metaLen = buf.getInt();
-        var res = Json.parseObject(new String(frame, 4, metaLen, StandardCharsets.UTF_8));
-        if (res.containsKey("await")) {
-            throw new IllegalStateException(
-                    "wasmo: invocation " + res.get("await") + " was never answered");
-        }
+        var res = decoded.res();
         var response =
                 SdkHttpResponse.builder().statusCode(((Number) res.get("status")).intValue());
         for (var kv : (List<?>) res.get("headers")) {
             var pair = (List<?>) kv;
             response.appendHeader((String) pair.get(0), (String) pair.get(1));
         }
-        int offset = 4 + metaLen;
+        var frame = decoded.frame();
+        int offset = decoded.bodyOffset();
         return HttpExecuteResponse.builder()
                 .response(response.build())
                 .responseBody(
@@ -231,29 +356,34 @@ public final class Wasmo implements SdkHttpClient {
         return sb.append("]}").toString();
     }
 
-    private byte[][] run(byte[][] invocation) {
+    private RunOutcome run(byte[][] invocation, String awaiting) {
         var meta = Json.parseObject(new String(invocation[0], StandardCharsets.UTF_8));
         var out = new StringBuilder("{\"id\":");
         Json.quote(out, (String) meta.get("id"));
+        out.append(",\"await\":");
+        Json.quote(out, awaiting);
         var handler = functions.get((String) meta.get("functionName"));
         if (handler == null) {
-            return new byte[][] {
-                out.append(",\"registered\":false}").toString().getBytes(StandardCharsets.UTF_8),
-                new byte[0]
-            };
+            return new RunOutcome(
+                    out.append(",\"registered\":false}")
+                            .toString()
+                            .getBytes(StandardCharsets.UTF_8),
+                    new byte[0],
+                    null);
         }
         var context = new FunctionContext(meta);
         var payload = new byte[0];
+        Error fatal = null;
         try {
             var result = handler.handle(new String(invocation[1], StandardCharsets.UTF_8), context);
             payload = (result == null ? "null" : result).getBytes(StandardCharsets.UTF_8);
-        } catch (Exception e) {
+        } catch (Throwable t) {
             out.append(",\"error\":{\"type\":");
-            Json.quote(out, e.getClass().getName());
+            Json.quote(out, t.getClass().getName());
             out.append(",\"message\":");
-            Json.quote(out, String.valueOf(e.getMessage()));
+            Json.quote(out, String.valueOf(t.getMessage()));
             out.append(",\"stackTrace\":[");
-            var trace = e.getStackTrace();
+            var trace = t.getStackTrace();
             for (int i = 0; i < trace.length; i++) {
                 if (i > 0) {
                     out.append(',');
@@ -261,23 +391,56 @@ public final class Wasmo implements SdkHttpClient {
                 Json.quote(out, trace[i].toString());
             }
             out.append("]}");
+            if (t instanceof VirtualMachineError || t instanceof ThreadDeath) {
+                fatal = (Error) t;
+            }
         }
         out.append(",\"log\":");
         Json.quote(out, context.logText());
-        return new byte[][] {out.append('}').toString().getBytes(StandardCharsets.UTF_8), payload};
+        return new RunOutcome(
+                out.append('}').toString().getBytes(StandardCharsets.UTF_8), payload, fatal);
     }
 
-    private synchronized byte[] roundtrip(
-            ExportFunction fn, Deque<byte[][]> pending, byte[] meta, byte[] body) {
+    private void ensureOpen(long expectedGen) {
         if (closed) {
             throw new IllegalStateException("wasmo: instance is closed");
         }
+        if (expectedGen >= 0 && generation != expectedGen) {
+            throw new IllegalStateException("wasmo: instance was reset during invocation");
+        }
+        if (poisoned != null) {
+            throw new IllegalStateException(
+                    "wasmo: instance poisoned by previous trap: " + poisoned.getMessage(),
+                    poisoned);
+        }
+    }
+
+    private byte[] roundtripLocked(
+            ExportFunction fn, Deque<byte[][]> pending, byte[] meta, byte[] body) {
         int metaPtr = put(meta);
-        int bodyPtr = put(body);
+        int bodyPtr;
+        try {
+            bodyPtr = put(body);
+        } catch (Throwable t) {
+            if (free != null) {
+                try {
+                    free.apply(metaPtr, meta.length);
+                } catch (Throwable ignored) {
+                    // ignore secondary trap during cleanup
+                }
+            }
+            if (poisoned == null) {
+                poisoned = t;
+            }
+            throw t;
+        }
         current = pending;
         long res;
         try {
             res = fn.apply(metaPtr, meta.length, bodyPtr, body.length)[0];
+        } catch (Throwable t) {
+            poisoned = t;
+            throw t;
         } finally {
             current = null;
         }
@@ -286,15 +449,36 @@ public final class Wasmo implements SdkHttpClient {
         }
         int ptr = (int) (res >>> 32);
         int len = (int) res;
-        var frame = memory.readBytes(ptr, len);
-        free.apply(ptr, len);
-        return frame;
+        try {
+            var frame = memory.readBytes(ptr, len);
+            free.apply(ptr, len);
+            return frame;
+        } catch (Throwable t) {
+            poisoned = t;
+            throw t;
+        }
     }
 
     private int put(byte[] data) {
-        int ptr = (int) alloc.apply(data.length)[0];
+        int ptr;
+        try {
+            ptr = (int) alloc.apply(data.length)[0];
+        } catch (Throwable t) {
+            poisoned = t;
+            throw t;
+        }
         if (data.length > 0) {
-            memory.write(ptr, data);
+            try {
+                memory.write(ptr, data);
+            } catch (Throwable t) {
+                try {
+                    free.apply(ptr, data.length);
+                } catch (Throwable ignored) {
+                    // ignore secondary trap during cleanup
+                }
+                poisoned = t;
+                throw t;
+            }
         }
         return ptr;
     }

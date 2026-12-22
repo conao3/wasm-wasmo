@@ -41,22 +41,27 @@ class FunctionContext:
             return "".join(self._lines)
 
 
-def run(handlers: dict[str, Handler], meta_bytes: bytes, payload: bytes) -> tuple[bytes, bytes]:
-    """Run one invocation and encode the result meta and payload for wasmo_complete."""
+def run(
+    handlers: dict[str, Handler], meta_bytes: bytes, payload: bytes
+) -> tuple[dict[str, Any], bytes, BaseException | None]:
+    """Run one invocation and prepare the result dict and payload for wasmo_complete."""
     meta = json.loads(meta_bytes)
     handler = handlers.get(meta["functionName"])
     if handler is None:
-        return json.dumps({"id": meta["id"], "registered": False}).encode(), b""
+        return {"id": meta["id"], "registered": False}, b"", None
     context = FunctionContext(meta)
     result: dict[str, Any] = {"id": meta["id"]}
     body = b""
+    fatal: BaseException | None = None
     try:
         body = json.dumps(handler(json.loads(payload), context)).encode()
-    except Exception as e:
+    except BaseException as e:
         result["error"] = {
             "type": type(e).__name__,
             "message": str(e),
             "stackTrace": [line.rstrip("\n") for line in traceback.format_tb(e.__traceback__)],
         }
+        if isinstance(e, (KeyboardInterrupt, SystemExit)):
+            fatal = e
     result["log"] = context._log_text()
-    return json.dumps(result).encode(), body
+    return result, body, fatal
