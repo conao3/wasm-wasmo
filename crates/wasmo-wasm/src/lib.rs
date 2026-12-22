@@ -6,6 +6,9 @@ use wasmo_core::Emulator;
 use wasmo_core::env::Env;
 use wasmo_core::wire::{Request, RequestMeta, Response};
 
+#[cfg(target_arch = "wasm32")]
+const _: () = assert!(usize::BITS <= 32);
+
 #[link(wasm_import_module = "wasmo")]
 unsafe extern "C" {
     #[link_name = "now_ms"]
@@ -52,12 +55,18 @@ pub extern "C" fn wasmo_alloc(len: usize) -> *mut u8 {
 /// `wasmo_alloc`, `wasmo_handle`, or `wasmo_complete`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wasmo_free(ptr: *mut u8, len: usize) {
+    if ptr.is_null() && len == 0 {
+        return;
+    }
     // A host may free an allocation without writing to it first.
     let raw = ptr::slice_from_raw_parts_mut(ptr.cast::<MaybeUninit<u8>>(), len);
     unsafe { drop(Box::from_raw(raw)) }
 }
 
 unsafe fn take_input(ptr: *mut u8, len: usize) -> Vec<u8> {
+    if ptr.is_null() && len == 0 {
+        return Vec::new();
+    }
     let raw = ptr::slice_from_raw_parts_mut(ptr, len);
     unsafe { Box::from_raw(raw) }.into_vec()
 }
@@ -83,7 +92,13 @@ pub unsafe extern "C" fn wasmo_handle(
     let res = match serde_json::from_slice::<RequestMeta>(&meta_bytes) {
         Ok(meta) => {
             let req = Request::from_meta(meta, body);
-            EMULATOR.with_borrow_mut(|emu| emu.handle(&req))
+            EMULATOR.with(|cell| match cell.try_borrow_mut() {
+                Ok(mut emu) => emu.handle(&req),
+                Err(_) => Response::text(
+                    500,
+                    "wasmo: emulator instance is poisoned or already borrowed".to_string(),
+                ),
+            })
         }
         Err(e) => Response::text(400, format!("wasmo: invalid request meta: {e}")),
     };
@@ -109,7 +124,14 @@ pub unsafe extern "C" fn wasmo_complete(
 ) -> u64 {
     let meta = unsafe { take_input(meta_ptr, meta_len) };
     let payload = unsafe { take_input(payload_ptr, payload_len) };
-    match EMULATOR.with_borrow_mut(|emu| emu.complete(&meta, payload)) {
+    let res = EMULATOR.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut emu) => emu.complete(&meta, payload),
+        Err(_) => Some(Response::text(
+            500,
+            "wasmo: emulator instance is poisoned or already borrowed".to_string(),
+        )),
+    });
+    match res {
         Some(res) => pack(res.encode_frame()),
         None => 0,
     }

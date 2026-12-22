@@ -28,6 +28,7 @@ use wire::{Request, Response};
 
 const MAX_DELIVERY_HOPS: usize = 256;
 const MAX_STEPS: usize = 100_000;
+pub const MAX_DECOMPRESSED_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
 pub struct Emulator<E: Env> {
     env: E,
@@ -143,16 +144,29 @@ impl<E: Env> Emulator<E> {
         {
             chunk_error = Some(AwsError::new(400, "IncompleteBody", e));
         }
-        if let Some(r) = normalized.as_mut().filter(|_| gzipped) {
+        if chunk_error.is_none()
+            && let Some(r) = normalized.as_mut().filter(|_| gzipped)
+        {
             let mut plain = Vec::new();
-            match flate2::read::MultiGzDecoder::new(r.body.as_slice()).read_to_end(&mut plain) {
+            let mut decoder = flate2::read::MultiGzDecoder::new(r.body.as_slice())
+                .take(MAX_DECOMPRESSED_BODY_BYTES + 1);
+            match decoder.read_to_end(&mut plain) {
+                Ok(_) if (plain.len() as u64) > MAX_DECOMPRESSED_BODY_BYTES => {
+                    chunk_error = Some(AwsError::new(
+                        413,
+                        "SerializationException",
+                        format!(
+                            "gzip body exceeds maximum decompressed size of {MAX_DECOMPRESSED_BODY_BYTES} bytes"
+                        ),
+                    ));
+                }
                 Ok(_) => r.body = plain,
                 Err(e) => {
                     chunk_error = Some(AwsError::new(
                         400,
                         "SerializationException",
                         format!("gzip body: {e}"),
-                    ))
+                    ));
                 }
             }
         }
@@ -163,9 +177,7 @@ impl<E: Env> Emulator<E> {
             .or_else(|| resolve(model, protocol, req));
         let mut effects = Effects::default();
         let mut res = match (op, chunk_error) {
-            (Some(op), Some(error)) => {
-                serialize_error(model, protocol, Some(op), &error, &request_id)
-            }
+            (op, Some(error)) => serialize_error(model, protocol, op, &error, &request_id),
             (Some(op), None) => {
                 let mut ctx = Ctx::new(
                     route.account.clone(),

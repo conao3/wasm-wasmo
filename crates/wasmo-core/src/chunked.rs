@@ -30,15 +30,19 @@ pub fn decode(body: &[u8]) -> Result<Decoded, String> {
         if size == 0 {
             break;
         }
-        let chunk = body
-            .get(pos..pos + size)
+        let end = pos
+            .checked_add(size)
             .ok_or("aws-chunked: truncated chunk")?;
+        let chunk = body.get(pos..end).ok_or("aws-chunked: truncated chunk")?;
         payload.extend_from_slice(chunk);
-        pos += size;
-        if body.get(pos..pos + 2) != Some(b"\r\n") {
+        pos = end;
+        let after = pos
+            .checked_add(2)
+            .ok_or("aws-chunked: missing CRLF after chunk")?;
+        if body.get(pos..after) != Some(b"\r\n") {
             return Err("aws-chunked: missing CRLF after chunk".into());
         }
-        pos += 2;
+        pos = after;
     }
     let mut trailers = Vec::new();
     while pos < body.len() {
@@ -128,6 +132,8 @@ mod tests {
     fn rejects_truncated_bodies() {
         assert!(decode(b"a\r\nshort\r\n0\r\n\r\n").is_err());
         assert!(decode(b"zz\r\n").is_err());
+        assert!(decode(b"ffffffffffffffff\r\n").is_err());
+        assert!(decode(b"ffffffff\r\n").is_err());
     }
 
     #[test]

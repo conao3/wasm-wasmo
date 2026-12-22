@@ -10,6 +10,7 @@ use crate::embedded_model;
 use crate::service::{Ctx, Delivery, InputExt, OpResult, Service, ServiceModel};
 
 const MAX_RETENTION_HOURS: i64 = 8760;
+const MAX_SHARDS: i64 = 10_000;
 const ON_DEMAND_SHARDS: usize = 4;
 
 #[derive(Debug, Clone)]
@@ -89,6 +90,9 @@ struct Stream {
 
 impl Stream {
     fn split_evenly(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
         let per = u128::MAX / count as u128;
         for i in 0..count {
             let start = per * i as u128;
@@ -191,6 +195,10 @@ fn not_found(message: impl Into<String>) -> AwsError {
 
 fn in_use(message: impl Into<String>) -> AwsError {
     AwsError::new(400, "ResourceInUseException", message)
+}
+
+fn limit_exceeded(message: impl Into<String>) -> AwsError {
+    AwsError::new(400, "LimitExceededException", message)
 }
 
 fn required<'a>(input: &'a Value, key: &str) -> Result<&'a str, AwsError> {
@@ -382,7 +390,18 @@ fn call(region: &mut Region, ctx: &mut Ctx<'_>, operation: &str, input: &Value) 
                         "1 validation error detected: Value '{n}' at 'shardCount' failed to satisfy constraint: Member must have value greater than or equal to 1"
                     )));
                 }
-                Some(n) => n as usize,
+                Some(n) if n > MAX_SHARDS => {
+                    return Err(limit_exceeded(format!(
+                        "ShardCount {n} exceeds the shard limit of {MAX_SHARDS} for stream {name} under account {}.",
+                        ctx.account
+                    )));
+                }
+                Some(n) => usize::try_from(n).map_err(|_| {
+                    limit_exceeded(format!(
+                        "ShardCount {n} exceeds the shard limit of {MAX_SHARDS} for stream {name} under account {}.",
+                        ctx.account
+                    ))
+                })?,
                 None if mode == "ON_DEMAND" => ON_DEMAND_SHARDS,
                 None => 1,
             };
@@ -781,6 +800,16 @@ fn call(region: &mut Region, ctx: &mut Ctx<'_>, operation: &str, input: &Value) 
             if target < 1 {
                 return Err(invalid("TargetShardCount must be at least 1."));
             }
+            if target > MAX_SHARDS {
+                return Err(limit_exceeded(format!(
+                    "TargetShardCount {target} exceeds the shard limit of {MAX_SHARDS}."
+                )));
+            }
+            let target_usize = usize::try_from(target).map_err(|_| {
+                limit_exceeded(format!(
+                    "TargetShardCount {target} exceeds the shard limit of {MAX_SHARDS}."
+                ))
+            })?;
             let current = s.open_count();
             let open: Vec<String> = s
                 .shards
@@ -789,7 +818,7 @@ fn call(region: &mut Region, ctx: &mut Ctx<'_>, operation: &str, input: &Value) 
                 .map(|x| x.id.clone())
                 .collect();
             open.iter().for_each(|id| s.close(id));
-            s.split_evenly(target as usize);
+            s.split_evenly(target_usize);
             json!({
                 "StreamName": s.name,
                 "StreamARN": s.arn,

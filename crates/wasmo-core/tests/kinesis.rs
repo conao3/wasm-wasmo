@@ -119,3 +119,50 @@ fn cbor_records_carry_bytes_and_millisecond_timestamps() {
         &text("ResourceNotFoundException")
     );
 }
+
+#[test]
+fn rejects_excessive_and_32bit_truncating_shard_counts() {
+    let mut emu = Emulator::new(FixedEnv {
+        now_ms: NOW_MS as f64,
+        seed: 1,
+    });
+    for huge in [4_294_967_296_u64, 1_000_000_000_u64] {
+        let res = call(
+            &mut emu,
+            "CreateStream",
+            vec![
+                ("StreamName", text("too-big")),
+                ("ShardCount", Cbor::Unsigned(huge)),
+            ],
+        );
+        assert_eq!(res.status, 400);
+        assert_eq!(
+            field(&decode(&res.body).unwrap(), "__type"),
+            &text("LimitExceededException")
+        );
+    }
+
+    ok(call(
+        &mut emu,
+        "CreateStream",
+        vec![
+            ("StreamName", text("small")),
+            ("ShardCount", Cbor::Unsigned(1)),
+        ],
+    ));
+    for huge in [4_294_967_296_u64, 1_000_000_000_u64] {
+        let res = call(
+            &mut emu,
+            "UpdateShardCount",
+            vec![
+                ("StreamName", text("small")),
+                ("TargetShardCount", Cbor::Unsigned(huge)),
+            ],
+        );
+        assert_eq!(res.status, 400);
+        assert_eq!(
+            field(&decode(&res.body).unwrap(), "__type"),
+            &text("LimitExceededException")
+        );
+    }
+}

@@ -114,3 +114,124 @@ fn cbor_requests_get_cbor() {
     let doc = wasmo_core::codec::cbor::decode(&res.body).unwrap();
     assert!(format!("{doc:?}").contains("Hits"), "{doc:?}");
 }
+
+#[test]
+fn rejects_gzip_decompression_bomb_and_keeps_emulator_usable() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+    let chunk = vec![0u8; 1024 * 1024];
+    for _ in 0..65 {
+        enc.write_all(&chunk).unwrap();
+    }
+    let compressed = enc.finish().unwrap();
+
+    let mut emu = emulator_with_data();
+    let res = emu.handle(&request(
+        "/",
+        &[
+            ("Content-Type", "application/x-amz-json-1.0"),
+            ("Content-Encoding", "gzip"),
+            (
+                "X-Amz-Target",
+                "GraniteServiceVersion20100801.PutMetricData",
+            ),
+        ],
+        &compressed,
+    ));
+    assert_eq!(res.status, 413, "{}", String::from_utf8_lossy(&res.body));
+    let err: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+    assert_eq!(err["__type"], "SerializationException");
+
+    let follow_up = emu.handle(&request(
+        "/",
+        &[
+            ("Content-Type", "application/x-amz-json-1.0"),
+            ("X-Amz-Target", "GraniteServiceVersion20100801.ListMetrics"),
+        ],
+        br#"{"Namespace":"App"}"#,
+    ));
+    assert_eq!(follow_up.status, 200);
+}
+
+#[test]
+fn preserves_incomplete_body_error_when_chunked_and_gzip_are_combined() {
+    let mut emu = emulator();
+    let res = emu.handle(&request(
+        "/",
+        &[
+            ("Content-Type", "application/x-amz-json-1.0"),
+            ("Content-Encoding", "aws-chunked, gzip"),
+            (
+                "X-Amz-Target",
+                "GraniteServiceVersion20100801.PutMetricData",
+            ),
+        ],
+        b"a\r\ntrunc",
+    ));
+    assert_eq!(res.status, 400);
+    let err: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+    assert_eq!(err["__type"], "IncompleteBody");
+}
+
+#[test]
+fn weighted_counts_compute_percentiles_in_constant_memory() {
+    let mut emu = emulator();
+    let put = emu.handle(&request(
+        "/",
+        &[
+            ("Content-Type", "application/x-amz-json-1.0"),
+            ("X-Amz-Target", "GraniteServiceVersion20100801.PutMetricData"),
+        ],
+        br#"{"Namespace":"App","MetricData":[{"MetricName":"Latency","Timestamp":1800000000,"Values":[42.0],"Counts":[1000000000.0]}]}"#,
+    ));
+    assert_eq!(put.status, 200, "{}", String::from_utf8_lossy(&put.body));
+
+    let stats = emu.handle(&request(
+        "/",
+        &[
+            ("Content-Type", "application/x-amz-json-1.0"),
+            (
+                "X-Amz-Target",
+                "GraniteServiceVersion20100801.GetMetricStatistics",
+            ),
+        ],
+        br#"{"Namespace":"App","MetricName":"Latency","StartTime":1799999940,"EndTime":1800000060,"Period":60,"ExtendedStatistics":["p50","p99"]}"#,
+    ));
+    assert_eq!(
+        stats.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&stats.body)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&stats.body).unwrap();
+    assert_eq!(body["Datapoints"][0]["ExtendedStatistics"]["p50"], 42.0);
+    assert_eq!(body["Datapoints"][0]["ExtendedStatistics"]["p99"], 42.0);
+
+    for bad in [0.0, -5.0] {
+        let payload = serde_json::json!({
+            "Namespace": "App",
+            "MetricData": [{
+                "MetricName": "Latency",
+                "Values": [42.0],
+                "Counts": [bad],
+            }]
+        });
+        let res = emu.handle(&request(
+            "/",
+            &[
+                ("Content-Type", "application/x-amz-json-1.0"),
+                (
+                    "X-Amz-Target",
+                    "GraniteServiceVersion20100801.PutMetricData",
+                ),
+            ],
+            payload.to_string().as_bytes(),
+        ));
+        assert_eq!(res.status, 400);
+        let err: serde_json::Value = serde_json::from_slice(&res.body).unwrap();
+        assert_eq!(err["__type"], "InvalidParameterValueException");
+    }
+}

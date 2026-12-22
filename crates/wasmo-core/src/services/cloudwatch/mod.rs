@@ -170,27 +170,38 @@ fn put_metric_data(region: &mut Region, now: f64, input: &Value) -> Result<(), A
                 unit: unit.clone(),
             }
         } else if !d.array_field("Values").is_empty() {
-            let values: Vec<f64> = d
-                .array_field("Values")
-                .iter()
-                .filter_map(Value::as_f64)
-                .collect();
-            let counts: Vec<f64> = d
-                .array_field("Counts")
-                .iter()
-                .filter_map(Value::as_f64)
-                .collect();
-            if !counts.is_empty() && counts.len() != values.len() {
+            let raw_values = d.array_field("Values");
+            let mut values = Vec::with_capacity(raw_values.len());
+            for item in raw_values {
+                let Some(v) = item.as_f64().filter(|v| v.is_finite()) else {
+                    return Err(invalid(
+                        "The parameter MetricData.member.Values must contain finite numbers.",
+                    ));
+                };
+                values.push(v);
+            }
+            let raw_counts = d.array_field("Counts");
+            if !raw_counts.is_empty() && raw_counts.len() != values.len() {
                 return Err(AwsError::new(
                     400,
                     "InvalidParameterCombination",
                     "The parameters MetricData.member.Values and MetricData.member.Counts must be of the same size.",
                 ));
             }
+            let mut counts = Vec::with_capacity(raw_counts.len());
+            for item in raw_counts {
+                let Some(c) = item.as_f64().filter(|c| c.is_finite() && *c > 0.0) else {
+                    return Err(invalid(
+                        "The parameter MetricData.member.Counts must contain positive finite numbers.",
+                    ));
+                };
+                counts.push(c);
+            }
             let mut p = Point {
                 ts,
                 min: f64::INFINITY,
                 max: f64::NEG_INFINITY,
+                values: Vec::with_capacity(values.len()),
                 unit: unit.clone(),
                 ..Default::default()
             };
@@ -200,8 +211,7 @@ fn put_metric_data(region: &mut Region, now: f64, input: &Value) -> Result<(), A
                 p.sum += v * c;
                 p.min = p.min.min(*v);
                 p.max = p.max.max(*v);
-                p.values
-                    .extend(std::iter::repeat_n(*v, c.max(0.0) as usize));
+                p.values.push((*v, c));
             }
             p
         } else {

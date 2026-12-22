@@ -11,7 +11,7 @@ pub struct Point {
     pub sum: f64,
     pub min: f64,
     pub max: f64,
-    pub values: Vec<f64>,
+    pub values: Vec<(f64, f64)>,
     pub unit: String,
 }
 
@@ -23,7 +23,7 @@ impl Point {
             sum: value,
             min: value,
             max: value,
-            values: vec![value],
+            values: vec![(value, 1.0)],
             unit: unit.to_string(),
         }
     }
@@ -36,7 +36,7 @@ pub struct Bucket {
     pub sum: f64,
     pub min: f64,
     pub max: f64,
-    pub values: Vec<f64>,
+    pub values: Vec<(f64, f64)>,
 }
 
 impl Bucket {
@@ -50,7 +50,7 @@ impl Bucket {
         }
         self.count += p.count;
         self.sum += p.sum;
-        self.values.extend(&p.values);
+        self.values.extend_from_slice(&p.values);
     }
 
     /// Value of `stat` (`Average`, `Sum`, `SampleCount`, `Minimum`, `Maximum`,
@@ -68,9 +68,25 @@ impl Bucket {
                     return None;
                 }
                 let mut v = self.values.clone();
-                v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                let rank = ((q / 100.0) * v.len() as f64).ceil().max(1.0) as usize;
-                v[rank.min(v.len()) - 1]
+                v.sort_by(|(a, _), (b, _)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let total_weight: f64 = v.iter().map(|(_, w)| *w).sum();
+                if !total_weight.is_finite() || total_weight <= 0.0 {
+                    return None;
+                }
+                if q <= 0.0 {
+                    return Some(v[0].0);
+                }
+                let target = (q * total_weight) / 100.0;
+                let mut cum = 0.0;
+                let mut picked = v[v.len() - 1].0;
+                for (val, weight) in &v {
+                    cum += *weight;
+                    if cum >= target {
+                        picked = *val;
+                        break;
+                    }
+                }
+                picked
             }
         })
     }
