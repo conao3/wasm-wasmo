@@ -25,9 +25,19 @@ jobs:
             ~/.nuget/packages
             ruby/vendor/bundle
             target
-          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock', 'go/go.sum', 'js/package-lock.json', 'jvm/pom.xml', 'dotnet/**/*.csproj', 'ruby/Gemfile.lock', 'flake.lock') }}
+          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock', 'go/go.sum', 'js/package-lock.json', 'jvm/pom.xml', 'dotnet/**/*.csproj', 'ruby/Gemfile.lock', 'ruby/wasmo.gemspec', 'flake.lock') }}
       - run: nix develop --command make lint
       - run: nix develop --command make test
+      - name: Check Wasm binary size
+        run: |
+          wasm=target/wasm32-unknown-unknown/release/wasmo_wasm.wasm
+          max_bytes=$((8 * 1024 * 1024))
+          size=$(wc -c < "$wasm" | tr -d '[:space:]')
+          echo "wasmo_wasm.wasm size: ${size} bytes (limit: ${max_bytes} bytes)"
+          if (( size <= 0 || size > max_bytes )); then
+            echo "::error::${wasm} size ${size} bytes exceeds ${max_bytes} bytes limit"
+            exit 1
+          fi
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: wasmo-wasm

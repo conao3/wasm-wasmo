@@ -120,7 +120,7 @@ Service behaviour runs against the parity fixtures of [bun-bunsai](https://githu
 | --- | --- | --- |
 | Go | `github.com/conao3/wasm-wasmo/go` | `go get github.com/conao3/wasm-wasmo/go` |
 | JavaScript / TypeScript | [`@conao3/wasmo`](https://www.npmjs.com/package/@conao3/wasmo) | `npm install --save-dev @conao3/wasmo` |
-| JVM | [`io.github.conao3:wasmo`](https://central.sonatype.com/artifact/io.github.conao3/wasmo) | Maven `<dependency><groupId>io.github.conao3</groupId><artifactId>wasmo</artifactId><version>0.1.1</version><scope>test</scope></dependency>` |
+| JVM | [`io.github.conao3:wasmo`](https://central.sonatype.com/artifact/io.github.conao3/wasmo) | Maven `<dependency><groupId>io.github.conao3</groupId><artifactId>wasmo</artifactId><version>0.1.3</version><scope>test</scope></dependency>` |
 | .NET | [`Wasmo`](https://www.nuget.org/packages/Wasmo) | `dotnet add package Wasmo` |
 | Python | [`wasmo`](https://pypi.org/project/wasmo/) | `pip install wasmo` |
 | Ruby | [`wasmo`](https://rubygems.org/gems/wasmo) | `gem install wasmo` |

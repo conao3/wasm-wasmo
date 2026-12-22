@@ -15,8 +15,8 @@ Gem::Specification.new do |spec|
   spec.homepage = "https://github.com/conao3/wasm-wasmo"
   spec.metadata = {
     "homepage_uri" => "https://github.com/conao3/wasm-wasmo",
-    "source_code_uri" => "https://github.com/conao3/wasm-wasmo/tree/main/ruby",
-    "documentation_uri" => "https://github.com/conao3/wasm-wasmo/tree/main/ruby#readme",
+    "source_code_uri" => "https://github.com/conao3/wasm-wasmo/tree/master/ruby",
+    "documentation_uri" => "https://github.com/conao3/wasm-wasmo/tree/master/ruby#readme",
     "changelog_uri" => "https://github.com/conao3/wasm-wasmo/releases",
     "bug_tracker_uri" => "https://github.com/conao3/wasm-wasmo/issues",
     "rubygems_mfa_required" => "true"

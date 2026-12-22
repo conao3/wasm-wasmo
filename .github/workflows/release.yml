@@ -26,6 +26,7 @@ concurrency:
 env:
   VERSION_FILES: >-
     VERSION
+    README.md
     Cargo.toml
     Cargo.lock
     js/package.json

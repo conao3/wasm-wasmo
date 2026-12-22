@@ -17,6 +17,7 @@ current() {
   echo "python/pyproject.toml $(sed -n 's/^version = "\(.*\)"$/\1/p' python/pyproject.toml)"
   echo "ruby/wasmo.gemspec $(sed -n 's/^  spec.version = "\(.*\)"$/\1/p' ruby/wasmo.gemspec)"
   echo "ruby/Gemfile.lock $(sed -n 's/^    wasmo (\(.*\))$/\1/p' ruby/Gemfile.lock)"
+  echo "README.md $(sed -n 's|.*<artifactId>wasmo</artifactId><version>\([^<]*\)</version>.*|\1|p' README.md)"
 }
 
 case "${1:-}" in
@@ -32,6 +33,7 @@ case "${1:-}" in
     sed -i 's/^version = ".*"$/version = "'"$version"'"/' python/pyproject.toml
     sed -i 's/^  spec.version = ".*"$/  spec.version = "'"$version"'"/' ruby/wasmo.gemspec
     sed -i 's/^    wasmo (.*)$/    wasmo ('"$version"')/' ruby/Gemfile.lock
+    sed -i 's|\(<artifactId>wasmo</artifactId><version>\)[^<]*\(</version>\)|\1'"$version"'\2|' README.md
     exec scripts/version.sh check
     ;;
   check)
