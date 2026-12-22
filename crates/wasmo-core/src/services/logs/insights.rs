@@ -97,25 +97,37 @@ fn find_word(s: &str, word: &str) -> Option<usize> {
     None
 }
 
+const MAX_COND_DEPTH: usize = 64;
+
 fn cond(s: &str) -> Result<Cond, String> {
+    cond_depth(s, 0)
+}
+
+fn cond_depth(s: &str, depth: usize) -> Result<Cond, String> {
+    if depth > MAX_COND_DEPTH {
+        return Err("filter expression exceeds maximum nesting depth".to_string());
+    }
     let s = s.trim();
     if let Some(at) = find_word(s, "or") {
         return Ok(Cond::Or(
-            Box::new(cond(&s[..at])?),
-            Box::new(cond(&s[at + 2..])?),
+            Box::new(cond_depth(&s[..at], depth + 1)?),
+            Box::new(cond_depth(&s[at + 2..], depth + 1)?),
         ));
     }
     if let Some(at) = find_word(s, "and") {
         return Ok(Cond::And(
-            Box::new(cond(&s[..at])?),
-            Box::new(cond(&s[at + 3..])?),
+            Box::new(cond_depth(&s[..at], depth + 1)?),
+            Box::new(cond_depth(&s[at + 3..], depth + 1)?),
         ));
     }
     if let Some(inner) = s.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
-        return cond(inner);
+        return cond_depth(inner, depth + 1);
     }
-    if s.len() > 4 && s[..4].eq_ignore_ascii_case("not ") {
-        return Ok(Cond::Not(Box::new(cond(&s[4..])?)));
+    if s.as_bytes()
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"not "))
+    {
+        return Ok(Cond::Not(Box::new(cond_depth(&s[4..], depth + 1)?)));
     }
     if let Some(at) = find_word(s, "like") {
         let field = s[..at].trim();
@@ -446,5 +458,11 @@ mod tests {
     #[test]
     fn rejects_unknown_commands() {
         assert!(run("frobnicate everything", rows()).is_err());
+    }
+
+    #[test]
+    fn multibyte_field_names_do_not_panic_not_prefix_check() {
+        let out = run("filter 日本語 = 1", rows()).unwrap();
+        assert!(out.is_empty());
     }
 }

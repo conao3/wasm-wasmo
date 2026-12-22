@@ -19,19 +19,22 @@ enum Arg {
     Call(String, Vec<Arg>),
 }
 
+const MAX_INTRINSIC_DEPTH: usize = 64;
+
 struct Parser<'a> {
     s: &'a str,
     i: usize,
+    depth: usize,
 }
 
 impl Parser<'_> {
     fn peek(&self) -> Option<char> {
-        self.s[self.i..].chars().next()
+        self.s.get(self.i..)?.chars().next()
     }
 
     fn skip_ws(&mut self) {
-        while self.peek().is_some_and(char::is_whitespace) {
-            self.i += 1;
+        while let Some(c) = self.peek().filter(|c| c.is_whitespace()) {
+            self.i += c.len_utf8();
         }
     }
 
@@ -40,6 +43,16 @@ impl Parser<'_> {
     }
 
     fn call(&mut self) -> Result<Arg, String> {
+        if self.depth >= MAX_INTRINSIC_DEPTH {
+            return Err(self.invalid());
+        }
+        self.depth += 1;
+        let res = self.call_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn call_inner(&mut self) -> Result<Arg, String> {
         let start = self.i;
         while self
             .peek()
@@ -121,8 +134,8 @@ impl Parser<'_> {
             Some('S') => self.call(),
             _ => {
                 let start = self.i;
-                while self.peek().is_some_and(|c| c != ',' && c != ')') {
-                    self.i += 1;
+                while let Some(c) = self.peek().filter(|&c| c != ',' && c != ')') {
+                    self.i += c.len_utf8();
                 }
                 let raw = self.s[start..self.i].trim();
                 serde_json::from_str(raw)
@@ -138,17 +151,25 @@ pub fn is_call(s: &str) -> bool {
 }
 
 pub fn parses(expr: &str) -> bool {
-    let mut p = Parser { s: expr, i: 0 };
+    let mut p = Parser {
+        s: expr,
+        i: 0,
+        depth: 0,
+    };
     p.skip_ws();
-    p.call().is_ok() && p.s[p.i..].trim().is_empty()
+    p.call().is_ok() && p.s.get(p.i..).is_some_and(|r| r.trim().is_empty())
 }
 
 /// Evaluates an intrinsic function expression.
 pub fn eval(expr: &str, scope: &mut Scope<'_, '_>) -> Result<Value, Failure> {
-    let mut p = Parser { s: expr, i: 0 };
+    let mut p = Parser {
+        s: expr,
+        i: 0,
+        depth: 0,
+    };
     p.skip_ws();
     let call = p.call().map_err(failure)?;
-    if !p.s[p.i..].trim().is_empty() {
+    if !p.s.get(p.i..).is_some_and(|r| r.trim().is_empty()) {
         return Err(failure(p.invalid()));
     }
     run(&call, scope)

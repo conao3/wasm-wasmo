@@ -27,30 +27,52 @@ pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
 /// into epoch seconds.
 pub fn parse_iso8601(s: &str) -> Option<f64> {
     let b = s.as_bytes();
-    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') {
+    if b.len() < 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't' | b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
         return None;
     }
-    let num = |r: std::ops::Range<usize>| s.get(r)?.parse::<i64>().ok();
+    let digits = |r: std::ops::Range<usize>| -> Option<i64> {
+        let slice = b.get(r)?;
+        if !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse::<i64>().ok()
+    };
     let (y, mo, d, h, mi, se) = (
-        num(0..4)?,
-        num(5..7)?,
-        num(8..10)?,
-        num(11..13)?,
-        num(14..16)?,
-        num(17..19)?,
+        digits(0..4)?,
+        digits(5..7)?,
+        digits(8..10)?,
+        digits(11..13)?,
+        digits(14..16)?,
+        digits(17..19)?,
     );
-    let mut rest = &s[19..];
+    let mut rest = s.get(19..)?;
     let mut frac = 0.0;
     if let Some(r) = rest.strip_prefix('.') {
         let end = r.find(|c: char| !c.is_ascii_digit()).unwrap_or(r.len());
+        if end == 0 {
+            return None;
+        }
         frac = format!("0.{}", &r[..end]).parse().ok()?;
         rest = &r[end..];
     }
-    let offset = match rest {
-        "" | "Z" | "z" => 0,
-        o if o.len() == 6 && matches!(&o[0..1], "+" | "-") => {
-            let sign = if o.starts_with('-') { -1 } else { 1 };
-            sign * (o[1..3].parse::<i64>().ok()? * 3600 + o[4..6].parse::<i64>().ok()? * 60)
+    let offset = match rest.as_bytes() {
+        b"" | b"Z" | b"z" => 0,
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2]
+            if h1.is_ascii_digit()
+                && h2.is_ascii_digit()
+                && m1.is_ascii_digit()
+                && m2.is_ascii_digit() =>
+        {
+            let hh = ((*h1 - b'0') as i64) * 10 + (*h2 - b'0') as i64;
+            let mm = ((*m1 - b'0') as i64) * 10 + (*m2 - b'0') as i64;
+            let dir = if *sign == b'-' { -1 } else { 1 };
+            dir * (hh * 3600 + mm * 60)
         }
         _ => return None,
     };
@@ -82,39 +104,46 @@ pub fn parse_http_date(s: &str) -> Option<f64> {
     Some((days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + se) as f64 + frac)
 }
 
-fn split(epoch: f64) -> (i64, i64, i64, i64, i64, i64, f64) {
-    let secs = epoch.floor() as i64;
-    let frac = epoch - secs as f64;
+fn split(epoch: f64) -> (i64, i64, i64, i64, i64, i64, i64, usize) {
+    let total_ms = if epoch.is_finite() {
+        (epoch * 1000.0)
+            .round()
+            .clamp(i64::MIN as f64, i64::MAX as f64) as i128
+    } else {
+        0
+    };
+    let secs = total_ms.div_euclid(1000) as i64;
+    let ms = total_ms.rem_euclid(1000) as i64;
     let days = secs.div_euclid(86400);
     let rem = secs.rem_euclid(86400);
     let (y, m, d) = civil_from_days(days);
-    (y, m, d, rem / 3600, rem % 3600 / 60, rem % 60, frac)
+    let wd = days.rem_euclid(7) as usize;
+    (y, m, d, rem / 3600, rem % 3600 / 60, rem % 60, ms, wd)
 }
 
-fn fraction(frac: f64) -> String {
-    if frac <= 0.0 {
+fn fraction(ms: i64) -> String {
+    if ms <= 0 {
         return String::new();
     }
-    let ms = (frac * 1000.0).round() as i64;
     let s = format!("{ms:03}");
     format!(".{}", s.trim_end_matches('0'))
 }
 
 pub fn format_iso8601(epoch: f64) -> String {
-    let (y, m, d, h, mi, s, frac) = split(epoch);
+    let (y, m, d, h, mi, s, ms, _) = split(epoch);
     format!(
         "{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}{}Z",
-        fraction(frac)
+        fraction(ms)
     )
 }
 
 pub fn format_http_date(epoch: f64) -> String {
-    let (y, m, d, h, mi, s, frac) = split(epoch);
-    let wd = WEEKDAYS[(epoch.floor() as i64).div_euclid(86400).rem_euclid(7) as usize];
+    let (y, m, d, h, mi, s, ms, wd_idx) = split(epoch);
+    let wd = WEEKDAYS[wd_idx];
     format!(
         "{wd}, {d:02} {} {y:04} {h:02}:{mi:02}:{s:02}{} GMT",
         MONTHS[m as usize - 1],
-        fraction(frac)
+        fraction(ms)
     )
 }
 
@@ -171,5 +200,13 @@ mod tests {
             parse_iso8601("2019-12-16T23:48:18+01:00"),
             Some(1576536498.0)
         );
+        assert_eq!(parse_iso8601("2015-01-25T08:00:00é1234"), None);
+        assert_eq!(format_iso8601(1_700_000_000.000_4), "2023-11-14T22:13:20Z");
+        assert_eq!(format_iso8601(1_700_000_000.999_6), "2023-11-14T22:13:21Z");
+        assert_eq!(format_iso8601(-0.000_4), "1970-01-01T00:00:00Z");
+        assert_eq!(format_iso8601(-0.999_6), "1969-12-31T23:59:59Z");
+        assert!(format_iso8601(1_700_000_000.000_4) < format_iso8601(1_700_000_000.999_6));
+        assert!(!format_http_date(1_700_000_000.000_4).contains(". GMT"));
+        assert!(!format_http_date(1_700_000_000.999_6).contains(". GMT"));
     }
 }

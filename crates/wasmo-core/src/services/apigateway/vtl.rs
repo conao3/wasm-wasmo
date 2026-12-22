@@ -49,10 +49,13 @@ enum Step {
     Call(String, Vec<Expr>),
 }
 
+const MAX_VTL_DEPTH: usize = 64;
+
 struct P<'a> {
     s: &'a [u8],
     src: &'a str,
     i: usize,
+    depth: usize,
 }
 
 const OPS: &[(&str, u8)] = &[
@@ -80,7 +83,9 @@ impl<'a> P<'a> {
     }
 
     fn at(&self, lit: &str) -> bool {
-        self.src[self.i..].starts_with(lit)
+        self.s
+            .get(self.i..)
+            .is_some_and(|rest| rest.starts_with(lit.as_bytes()))
     }
 
     fn ws(&mut self) {
@@ -115,8 +120,10 @@ impl<'a> P<'a> {
                 if let Some(stop) = stops.iter().find(|s| {
                     self.at(s)
                         && (s.ends_with('}')
-                            || !self.src[self.i + s.len()..]
-                                .starts_with(|c: char| c.is_ascii_alphabetic()))
+                            || !self
+                                .s
+                                .get(self.i + s.len())
+                                .is_some_and(u8::is_ascii_alphabetic))
                 }) {
                     if !text.is_empty() {
                         out.push(Node::Text(std::mem::take(&mut text)));
@@ -145,7 +152,10 @@ impl<'a> P<'a> {
                 }
                 self.i = save;
             }
-            let ch = self.src[self.i..].chars().next().expect("in range");
+            let Some(ch) = self.src.get(self.i..).and_then(|r| r.chars().next()) else {
+                self.i += 1;
+                continue;
+            };
             text.push(ch);
             self.i += ch.len_utf8();
         }
@@ -156,6 +166,16 @@ impl<'a> P<'a> {
     }
 
     fn directive(&mut self) -> Option<Node> {
+        if self.depth >= MAX_VTL_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let out = self.directive_inner();
+        self.depth -= 1;
+        out
+    }
+
+    fn directive_inner(&mut self) -> Option<Node> {
         self.i += 1;
         let braced = self.peek() == Some(b'{');
         if braced {
@@ -355,15 +375,24 @@ impl<'a> P<'a> {
     }
 
     fn unary(&mut self) -> Option<Expr> {
+        if self.depth >= MAX_VTL_DEPTH {
+            return None;
+        }
         self.ws();
         match self.peek()? {
             b'!' => {
                 self.i += 1;
-                Some(Expr::Not(Box::new(self.unary()?)))
+                self.depth += 1;
+                let inner = self.unary();
+                self.depth -= 1;
+                Some(Expr::Not(Box::new(inner?)))
             }
             b'(' => {
                 self.i += 1;
-                let e = self.expr()?;
+                self.depth += 1;
+                let e = self.expr();
+                self.depth -= 1;
+                let e = e?;
                 self.ws();
                 (self.peek() == Some(b')')).then(|| self.i += 1)?;
                 Some(e)
@@ -390,8 +419,10 @@ impl<'a> P<'a> {
                 while self.peek().is_some_and(|c| c != q) {
                     self.i += 1;
                 }
-                let text = self.src[start..self.i].to_string();
-                self.i += 1;
+                let text = self.src.get(start..self.i).unwrap_or_default().to_string();
+                if self.i < self.s.len() {
+                    self.i += 1;
+                }
                 Some(if q == b'"' && text.contains('$') {
                     Expr::Interp(text)
                 } else {
@@ -400,19 +431,24 @@ impl<'a> P<'a> {
             }
             b'[' => {
                 self.i += 1;
-                let mut items = Vec::new();
-                loop {
-                    self.ws();
-                    if self.peek() == Some(b']') {
-                        self.i += 1;
-                        return Some(Expr::List(items));
+                self.depth += 1;
+                let res = (|| {
+                    let mut items = Vec::new();
+                    loop {
+                        self.ws();
+                        if self.peek() == Some(b']') {
+                            self.i += 1;
+                            return Some(Expr::List(items));
+                        }
+                        items.push(self.expr()?);
+                        self.ws();
+                        if self.peek() == Some(b',') {
+                            self.i += 1;
+                        }
                     }
-                    items.push(self.expr()?);
-                    self.ws();
-                    if self.peek() == Some(b',') {
-                        self.i += 1;
-                    }
-                }
+                })();
+                self.depth -= 1;
+                res
             }
             _ => {
                 let start = self.i;
@@ -443,37 +479,49 @@ pub fn render(template: &str, scope: &Scope<'_>) -> String {
         s: template.as_bytes(),
         src: template,
         i: 0,
+        depth: 0,
     };
     let (nodes, _) = p.nodes(&[]);
     let mut vars = HashMap::new();
     let mut out = String::new();
-    run(&nodes, scope, &mut vars, &mut out);
+    run(&nodes, scope, &mut vars, &mut out, 0);
     out
 }
 
-fn run(nodes: &[Node], scope: &Scope<'_>, vars: &mut HashMap<String, Value>, out: &mut String) {
+fn run(
+    nodes: &[Node],
+    scope: &Scope<'_>,
+    vars: &mut HashMap<String, Value>,
+    out: &mut String,
+    depth: usize,
+) {
+    if depth > MAX_VTL_DEPTH {
+        return;
+    }
     for n in nodes {
         match n {
             Node::Text(t) => out.push_str(t),
-            Node::Ref { quiet, expr } => match eval(expr, scope, vars) {
+            Node::Ref { quiet, expr } => match eval_depth(expr, scope, vars, depth + 1) {
                 Some(v) => out.push_str(&text(&v)),
                 None if *quiet => {}
                 None => out.push_str(&source(expr)),
             },
             Node::Set(name, e) => {
-                let v = eval(e, scope, vars).unwrap_or(Value::Null);
+                let v = eval_depth(e, scope, vars, depth + 1).unwrap_or(Value::Null);
                 vars.insert(name.clone(), v);
             }
             Node::If(branches, otherwise) => {
                 let chosen = branches
                     .iter()
-                    .find(|(c, _)| truthy(&eval(c, scope, vars).unwrap_or(Value::Null)))
+                    .find(|(c, _)| {
+                        truthy(&eval_depth(c, scope, vars, depth + 1).unwrap_or(Value::Null))
+                    })
                     .map(|(_, b)| b)
                     .unwrap_or(otherwise);
-                run(chosen, scope, vars, out);
+                run(chosen, scope, vars, out, depth + 1);
             }
             Node::Foreach(var, list, body) => {
-                let items = match eval(list, scope, vars) {
+                let items = match eval_depth(list, scope, vars, depth + 1) {
                     Some(Value::Array(a)) => a,
                     Some(Value::Object(o)) => o.values().cloned().collect(),
                     _ => Vec::new(),
@@ -486,7 +534,7 @@ fn run(nodes: &[Node], scope: &Scope<'_>, vars: &mut HashMap<String, Value>, out
                         json!({ "hasNext": i + 1 < n, "index": i, "count": i + 1 }),
                     );
                     vars.insert("velocityCount".into(), json!(i + 1));
-                    run(body, scope, vars, out);
+                    run(body, scope, vars, out, depth + 1);
                 }
             }
         }
@@ -527,6 +575,18 @@ fn truthy(v: &Value) -> bool {
 }
 
 fn eval(e: &Expr, scope: &Scope<'_>, vars: &HashMap<String, Value>) -> Option<Value> {
+    eval_depth(e, scope, vars, 0)
+}
+
+fn eval_depth(
+    e: &Expr,
+    scope: &Scope<'_>,
+    vars: &HashMap<String, Value>,
+    depth: usize,
+) -> Option<Value> {
+    if depth > MAX_VTL_DEPTH {
+        return None;
+    }
     match e {
         Expr::Lit(v) => Some(v.clone()),
         Expr::Interp(t) => {
@@ -536,9 +596,10 @@ fn eval(e: &Expr, scope: &Scope<'_>, vars: &HashMap<String, Value>) -> Option<Va
                 s: t.as_bytes(),
                 src: t,
                 i: 0,
+                depth,
             };
             let (nodes, _) = p.nodes(&[]);
-            run(&nodes, scope, &mut vars2, &mut out);
+            run(&nodes, scope, &mut vars2, &mut out, depth + 1);
             Some(Value::String(out))
         }
         Expr::List(items) => Some(Value::Array(
@@ -874,5 +935,13 @@ mod tests {
             ),
             "Action=SendMessage&MessageBody=%7B%7D"
         );
+    }
+
+    #[test]
+    fn handles_unterminated_strings_and_multibyte_utf8() {
+        let s = scope("{}");
+        let _ = render("#set($a = \"unterminated", &s);
+        let _ = render("#if($x == '日本語", &s);
+        assert_eq!(render("#set($a = '日本語')$a", &s), "日本語");
     }
 }

@@ -1525,6 +1525,10 @@ impl Execution {
         self.stop(ctx, fx);
     }
 
+    pub fn has_runs(&self) -> bool {
+        !self.runs.is_empty()
+    }
+
     /// `RedriveExecution`: restarts the top-level run at the state where it
     /// stopped.
     pub fn redrive(&mut self, ctx: &mut Ctx<'_>, fx: &mut Vec<Effect>) {
@@ -1541,7 +1545,9 @@ impl Execution {
             )),
             ctx,
         );
-        let root = &mut self.runs[0];
+        let Some(root) = self.runs.first_mut() else {
+            return;
+        };
         root.done = false;
         root.wait = Wait::None;
         root.retries.clear();
@@ -1607,8 +1613,14 @@ fn task_token(ctx: &mut Ctx<'_>) -> String {
 }
 
 pub fn iso(ms: f64) -> String {
-    let s = format_iso8601((ms / 1000.0).floor());
-    format!("{}.{:03}Z", &s[..19], (ms as u64) % 1000)
+    let total_ms = if ms.is_finite() {
+        ms.round().clamp(i64::MIN as f64, i64::MAX as f64) as i128
+    } else {
+        0
+    };
+    let s = format_iso8601(total_ms.div_euclid(1000) as f64);
+    let stem = s.strip_suffix('Z').unwrap_or(&s);
+    format!("{stem}.{:03}Z", total_ms.rem_euclid(1000))
 }
 
 fn csv_items(text: &str, config: &Value) -> Vec<Value> {

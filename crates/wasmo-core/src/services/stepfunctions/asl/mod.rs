@@ -453,4 +453,26 @@ mod tests {
         ]})));
         assert!(choice(&json!({"Variable": "$.x", "StringEquals": "a"}), &scope).is_err());
     }
+
+    #[test]
+    fn intrinsics_handle_unicode_whitespace_and_arguments() {
+        use crate::env::FixedEnv;
+        use crate::service::Ctx;
+
+        let mut env = FixedEnv {
+            now_ms: 0.0,
+            seed: 1,
+        };
+        let mut ctx = Ctx::new("000000000000", "us-east-1", "http://wasmo.local", &mut env);
+        let input = json!({});
+        let context = json!({});
+        let mut scope = Scope {
+            input: &input,
+            context: &context,
+            ctx: &mut ctx,
+        };
+        let out = intrinsic::eval("States.Format(\u{3000}'hi'\u{3000})", &mut scope).unwrap();
+        assert_eq!(out, json!("hi"));
+        assert!(intrinsic::eval("States.Array(日本語)", &mut scope).is_err());
+    }
 }

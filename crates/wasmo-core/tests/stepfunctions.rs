@@ -693,3 +693,37 @@ fn eventbridge_targets_start_executions_and_test_state() {
     assert_eq!(t["output"], "{\"v\":3}");
     assert_eq!(t["nextState"], "After");
 }
+
+#[test]
+fn redriving_failed_jsonata_execution_returns_not_redrivable() {
+    let mut m = Mock::new();
+    let sm = m.sfn(
+        "CreateStateMachine",
+        json!({
+            "name": "jsonata-sm",
+            "roleArn": ROLE,
+            "definition": json!({
+                "QueryLanguage": "JSONata",
+                "StartAt": "Only",
+                "States": { "Only": { "Type": "Pass", "End": true } }
+            }).to_string(),
+        }),
+    );
+    let sm_arn = sm["stateMachineArn"].as_str().unwrap();
+    let ex = m.sfn(
+        "StartExecution",
+        json!({ "stateMachineArn": sm_arn, "input": "{}" }),
+    );
+    let ex_arn = ex["executionArn"].as_str().unwrap();
+    let desc = m.sfn("DescribeExecution", json!({ "executionArn": ex_arn }));
+    assert_eq!(desc["status"], "FAILED");
+    assert_eq!(desc["redriveStatus"], "NOT_REDRIVABLE");
+
+    let (status, err) = m.json(
+        "states",
+        "AWSStepFunctions.RedriveExecution",
+        json!({ "executionArn": ex_arn }),
+    );
+    assert_eq!(status, 400, "{err}");
+    assert_eq!(err["__type"], "ExecutionNotRedrivable");
+}

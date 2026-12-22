@@ -579,7 +579,7 @@ fn insights_rows(ctx: &Ctx<'_>, region: &Region, q: &Query) -> (Vec<Row>, usize)
                 let mut row = Row::new();
                 row.insert(
                     "@timestamp".to_string(),
-                    format!("{} {}", &ts[..10], ts[11..].trim_end_matches('Z')),
+                    ts.trim_end_matches('Z').replacen('T', " ", 1),
                 );
                 row.insert("@message".to_string(), e.message.clone());
                 row.insert("@logStream".to_string(), sname.clone());

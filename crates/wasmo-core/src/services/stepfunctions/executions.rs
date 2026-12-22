@@ -64,7 +64,9 @@ pub(super) fn describe(ex: &Execution) -> Value {
 }
 
 fn redrivable(ex: &Execution) -> bool {
-    ex.kind == "STANDARD" && matches!(ex.status.as_str(), "FAILED" | "ABORTED" | "TIMED_OUT")
+    ex.kind == "STANDARD"
+        && ex.has_runs()
+        && matches!(ex.status.as_str(), "FAILED" | "ABORTED" | "TIMED_OUT")
 }
 
 /// Starts an execution. For `StartSyncExecution` the response waits for the
