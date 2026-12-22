@@ -352,9 +352,10 @@ fn arrays(name: &str, args: &[Value]) -> Result<Value, Failure> {
             if size <= 0 {
                 return Err(failure(format!("{name} requires a positive chunk size")));
             }
+            let chunk_size = usize::try_from(size).unwrap_or(usize::MAX);
             Ok(json!(
                 array(&args[0], name)?
-                    .chunks(size as usize)
+                    .chunks(chunk_size)
                     .map(<[Value]>::to_vec)
                     .collect::<Vec<_>>()
             ))

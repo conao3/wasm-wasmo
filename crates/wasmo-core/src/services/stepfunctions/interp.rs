@@ -1113,7 +1113,7 @@ impl Execution {
             }
         };
         if let Some(max) = config.get("MaxItems").and_then(Value::as_u64) {
-            items.truncate(max as usize);
+            items.truncate(usize::try_from(max).unwrap_or(usize::MAX));
         }
         Ok(items)
     }
@@ -1131,8 +1131,8 @@ impl Execution {
                 let size = b
                     .get("MaxItemsPerBatch")
                     .and_then(Value::as_u64)
-                    .unwrap_or(items.len().max(1) as u64)
-                    .max(1) as usize;
+                    .map(|n| usize::try_from(n.max(1)).unwrap_or(usize::MAX))
+                    .unwrap_or_else(|| items.len().max(1));
                 let batch_input = b.get("BatchInput").cloned();
                 items
                     .chunks(size)
@@ -1167,7 +1167,8 @@ impl Execution {
         let max = state
             .get("MaxConcurrency")
             .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+            .unwrap_or(0);
         let map_run = distributed.then(|| {
             let arn = format!(
                 "{}/{}:{}",

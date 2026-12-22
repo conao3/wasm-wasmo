@@ -175,11 +175,10 @@ fn page<T: Clone>(items: &[T], token: Option<&str>, size: usize) -> (Vec<T>, Opt
         .and_then(|t| STANDARD.decode(t).ok())
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(items.len());
-    let end = (start + size).min(items.len());
+        .unwrap_or(0);
+    let (s, end) = crate::service::page_bounds(items.len(), start, size);
     let next = (end < items.len()).then(|| STANDARD.encode(end.to_string()));
-    (items[start..end].to_vec(), next)
+    (items[s..end].to_vec(), next)
 }
 
 fn name_of(arn: &str) -> &str {
@@ -1234,7 +1233,7 @@ fn sms_op(region: &mut Region, operation: &str, input: &Value) -> OpResult {
             let size = input
                 .i64_field("MaxResults")
                 .filter(|n| *n > 0)
-                .map_or(PAGE_SIZE, |n| n as usize);
+                .map_or(PAGE_SIZE, crate::service::clamp_limit);
             let (items, next) = page(&all, input.str_field("NextToken"), size);
             let mut out = json!({ "PhoneNumbers": items });
             if let Some(n) = next {

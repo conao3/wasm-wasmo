@@ -116,14 +116,11 @@ fn paginate(items: Vec<Value>, input: &Value, key: &str) -> Value {
         .and_then(|t| STANDARD.decode(t).ok())
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(items.len());
-    let end = input
-        .i64_field("Limit")
-        .filter(|l| *l > 0)
-        .map_or(items.len(), |l| (start + l as usize).min(items.len()));
-    let mut out = json!({ key: items[start..end] });
-    if end < items.len() {
+        .unwrap_or(0);
+    let limit = input.i64_field("Limit").filter(|l| *l > 0);
+    let (slice, next) = crate::service::paginate_slice(&items, start, limit, items.len());
+    let mut out = json!({ key: slice });
+    if let Some(end) = next {
         out["NextToken"] = json!(STANDARD.encode(end.to_string()));
     }
     out

@@ -186,9 +186,10 @@ fn paginate(items: Vec<String>, input: &Value) -> (Vec<String>, Option<String>) 
         .unwrap_or(0);
     match input.i64_field("MaxResults") {
         Some(max) => {
-            let end = (start + max.max(0) as usize).min(items.len());
+            let lim = usize::try_from(max.max(0)).unwrap_or(usize::MAX);
+            let (s, end) = crate::service::page_bounds(items.len(), start, lim);
             let next = (end < items.len()).then(|| STANDARD.encode(end.to_string()));
-            (items[start.min(end)..end].to_vec(), next)
+            (items[s..end].to_vec(), next)
         }
         None => (items.into_iter().skip(start).collect(), None),
     }

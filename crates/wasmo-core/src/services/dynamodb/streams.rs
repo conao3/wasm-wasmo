@@ -209,7 +209,7 @@ fn call(region: &mut Region, operation: &str, input: &Value) -> OpResult {
         "ListStreams" => {
             let table = input.str_field("TableName");
             let start = input.str_field("ExclusiveStartStreamArn");
-            let limit = input.i64_field("Limit").unwrap_or(100).max(1) as usize;
+            let limit = crate::service::clamp_limit(input.i64_field("Limit").unwrap_or(100));
             let mut matching: Vec<&Stream> = region
                 .streams
                 .values()

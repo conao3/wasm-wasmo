@@ -387,7 +387,7 @@ fn limit(input: &Value) -> Result<Option<usize>, AwsError> {
         Some(l) if l < 1 => Err(validation(format!(
             "1 validation error detected: Value '{l}' at 'limit' failed to satisfy constraint: Member must have value greater than or equal to 1"
         ))),
-        l => Ok(l.map(|l| l as usize)),
+        l => Ok(l.map(crate::service::clamp_limit)),
     }
 }
 

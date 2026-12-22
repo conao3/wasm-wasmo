@@ -115,7 +115,7 @@ pub fn list_backups(region: &mut Region, _ctx: &mut Ctx<'_>, input: &Value) -> O
         .collect();
     let limit = input
         .i64_field("Limit")
-        .map_or(all.len(), |l| l.max(1) as usize);
+        .map_or(all.len(), crate::service::clamp_limit);
     let page = &all[..limit.min(all.len())];
     let summaries: Vec<Value> = page
         .iter()

@@ -158,14 +158,13 @@ fn page<T: Clone>(items: Vec<T>, input: &Value, default: usize) -> (Vec<T>, Opti
         .and_then(|t| STANDARD.decode(t).ok())
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(items.len());
-    let limit = input
-        .i64_field("limit")
-        .map_or(default, |l| l.max(1) as usize);
-    let end = (start + limit).min(items.len());
-    let next = (end < items.len()).then(|| STANDARD.encode(end.to_string()));
-    (items[start..end].to_vec(), next)
+        .unwrap_or(0);
+    let (slice, next) =
+        crate::service::paginate_slice(&items, start, input.i64_field("limit"), default);
+    (
+        slice.to_vec(),
+        next.map(|end| STANDARD.encode(end.to_string())),
+    )
 }
 
 fn with_next(mut out: Value, next: Option<String>) -> Value {
@@ -485,7 +484,7 @@ fn get_events(region: &Region, input: &Value) -> OpResult {
         .collect();
     let limit = input
         .i64_field("limit")
-        .map_or(10000, |l| l.max(1) as usize);
+        .map_or(10000, crate::service::clamp_limit);
     let head = input.get("startFromHead").and_then(Value::as_bool) == Some(true);
     let token = input.str_field("nextToken");
     let parse_tok = |prefix: &str| {
@@ -495,7 +494,7 @@ fn get_events(region: &Region, input: &Value) -> OpResult {
             .map(|n| n.min(events.len()))
     };
     let (from, to) = if let Some(i) = parse_tok("f/") {
-        (i, (i + limit).min(events.len()))
+        (i, i.saturating_add(limit).min(events.len()))
     } else if let Some(i) = parse_tok("b/") {
         (i.saturating_sub(limit), i)
     } else if head {
@@ -1134,7 +1133,7 @@ fn queries(region: &mut Region, ctx: &mut Ctx<'_>, operation: &str, input: &Valu
                 groups,
                 start: input.i64_field("startTime"),
                 end: input.i64_field("endTime"),
-                limit: input.i64_field("limit").map(|l| l.max(1) as usize),
+                limit: input.i64_field("limit").map(crate::service::clamp_limit),
                 created: now,
                 status: "Scheduled".to_string(),
                 results: None,

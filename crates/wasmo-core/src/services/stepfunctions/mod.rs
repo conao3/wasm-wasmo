@@ -137,15 +137,10 @@ fn page(items: Vec<Value>, input: &Value) -> (Vec<Value>, Option<String>) {
     let start = input
         .str_field("nextToken")
         .and_then(|t| t.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(items.len());
-    let limit = match input.i64_field("maxResults") {
-        Some(n) if n > 0 => n as usize,
-        _ => 100,
-    };
-    let end = (start + limit).min(items.len());
-    let next = (end < items.len()).then(|| end.to_string());
-    (items[start..end].to_vec(), next)
+        .unwrap_or(0);
+    let limit = input.i64_field("maxResults").filter(|n| *n > 0);
+    let (slice, next) = crate::service::paginate_slice(&items, start, limit, 100);
+    (slice.to_vec(), next.map(|end| end.to_string()))
 }
 
 fn paged(key: &str, items: Vec<Value>, input: &Value) -> Value {

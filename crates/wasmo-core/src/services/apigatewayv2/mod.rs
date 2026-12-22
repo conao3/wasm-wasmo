@@ -411,10 +411,10 @@ fn page(items: Vec<Value>, input: &Value) -> Value {
         .unwrap_or(0)
         .min(items.len());
     let limit = match input.i64_field("MaxResults") {
-        Some(n) if n > 0 => n as usize,
+        Some(n) if n > 0 => crate::service::clamp_limit(n),
         _ => 100,
     };
-    let end = (start + limit).min(items.len());
+    let (_, end) = crate::service::page_bounds(items.len(), start, limit);
     let mut out = json!({ "Items": items[start..end] });
     if end < items.len() {
         out["NextToken"] = json!(end.to_string());

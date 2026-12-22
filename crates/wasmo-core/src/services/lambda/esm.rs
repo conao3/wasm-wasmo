@@ -63,8 +63,8 @@ impl Esm {
         self.config
             .get("BatchSize")
             .and_then(Value::as_u64)
+            .map(|n| usize::try_from(n.clamp(1, 10_000)).unwrap_or(10_000))
             .unwrap_or(10)
-            .max(1) as usize
     }
 
     fn reports_failures(&self) -> bool {
@@ -797,6 +797,7 @@ fn create(ctx: &mut Ctx<'_>, region: &mut Region, input: &Value) -> Result<Value
             "1 validation error detected: Value null at 'startingPosition' failed to satisfy constraint: Member must not be null.",
         ));
     }
+    validate_batch_size(source, &source_arn, input)?;
     let uuid = ctx.uuid();
     let mut config = Map::new();
     config.insert("UUID".into(), json!(uuid));
@@ -862,6 +863,28 @@ fn create(ctx: &mut Ctx<'_>, region: &mut Region, input: &Value) -> Result<Value
     Ok(out)
 }
 
+fn validate_batch_size(source: Source, arn: &str, input: &Value) -> Result<(), AwsError> {
+    let Some(v) = input.get("BatchSize").filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    let max = if source == Source::Sqs && arn.ends_with(".fifo") {
+        10
+    } else {
+        10_000
+    };
+    let Some(n) = v.as_i64() else {
+        return Err(invalid(format!(
+            "BatchSize must be an integer between 1 and {max}."
+        )));
+    };
+    if !(1..=max).contains(&n) {
+        return Err(invalid(format!(
+            "1 validation error detected: Value '{n}' at 'batchSize' failed to satisfy constraint: Member must have value between 1 and {max}"
+        )));
+    }
+    Ok(())
+}
+
 fn missing(uuid: &str) -> AwsError {
     not_found(format!(
         "The resource you requested does not exist. (Service: Lambda, Status Code: 404, Request ID: {uuid})"
@@ -912,6 +935,11 @@ pub(super) fn call(
                 Some(raw) => Some(bind_function(ctx, region, raw)?),
                 None => None,
             };
+            {
+                let e = region.esms.get(&uuid).expect("checked above");
+                let arn = e.config.str_field("EventSourceArn").unwrap_or_default();
+                validate_batch_size(e.source, arn, input)?;
+            }
             let e = region.esms.get_mut(&uuid).expect("checked above");
             if let Some((name, qualifier, arn)) = rebind {
                 e.function = name;

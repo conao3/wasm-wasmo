@@ -326,14 +326,13 @@ fn page<T: Clone>(items: &[T], input: &Value, key: &str) -> (Vec<T>, Option<Stri
         .and_then(|t| STANDARD.decode(t).ok())
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(items.len());
-    let limit = input
-        .i64_field(key)
-        .map_or(items.len(), |l| l.max(1) as usize);
-    let end = (start + limit).min(items.len());
-    let next = (end < items.len()).then(|| STANDARD.encode(end.to_string()));
-    (items[start..end].to_vec(), next)
+        .unwrap_or(0);
+    let (slice, next) =
+        crate::service::paginate_slice(items, start, input.i64_field(key), items.len());
+    (
+        slice.to_vec(),
+        next.map(|end| STANDARD.encode(end.to_string())),
+    )
 }
 
 fn metrics_change(stream: &mut Stream, input: &Value, enable: bool) -> Value {
@@ -476,7 +475,9 @@ fn call(region: &mut Region, ctx: &mut Ctx<'_>, operation: &str, input: &Value) 
                 .filter(|sh| after.is_none_or(|a| sh.id.as_str() > a))
                 .map(Shard::to_value)
                 .collect();
-            let limit = input.i64_field("Limit").map_or(100, |l| l.max(1) as usize);
+            let limit = input
+                .i64_field("Limit")
+                .map_or(100, crate::service::clamp_limit);
             let more = shards.len() > limit;
             let mut d = json!({
                 "StreamName": s.name,
@@ -708,7 +709,7 @@ fn call(region: &mut Region, ctx: &mut Ctx<'_>, operation: &str, input: &Value) 
                 .collect();
             let limit = input
                 .i64_field("Limit")
-                .map_or(tags.len(), |l| l.max(1) as usize);
+                .map_or(tags.len(), crate::service::clamp_limit);
             let more = tags.len() > limit;
             let shown: BTreeMap<String, String> = tags.into_iter().take(limit).collect();
             json!({ "Tags": tag_list(&shown), "HasMoreTags": more })

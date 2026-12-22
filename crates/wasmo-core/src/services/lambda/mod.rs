@@ -215,14 +215,10 @@ fn page(items: Vec<Value>, input: &Value, key: &str) -> (Vec<Value>, Option<Stri
     let start = input
         .str_field("Marker")
         .and_then(|t| t.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(items.len());
-    let limit = input
-        .i64_field(key)
-        .map_or(items.len(), |l| l.max(1) as usize);
-    let end = (start + limit).min(items.len());
-    let next = (end < items.len()).then(|| end.to_string());
-    (items[start..end].to_vec(), next)
+        .unwrap_or(0);
+    let (slice, next) =
+        crate::service::paginate_slice(&items, start, input.i64_field(key), items.len());
+    (slice.to_vec(), next.map(|end| end.to_string()))
 }
 
 fn tag_resource(ctx: &mut Ctx<'_>, region: &mut Region, op: &str, input: &Value) -> OpResult {

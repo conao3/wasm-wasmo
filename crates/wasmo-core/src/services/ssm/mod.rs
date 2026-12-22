@@ -172,7 +172,7 @@ pub(crate) fn page<T>(
 ) -> Result<(Vec<T>, Option<String>), AwsError> {
     let limit = match input.i64_field("MaxResults") {
         None => default,
-        Some(n) if n >= 1 && n as usize <= max => n as usize,
+        Some(n) if n >= 1 && usize::try_from(n).is_ok_and(|u| u <= max) => n as usize,
         Some(n) => {
             return Err(validation(format!(
                 "1 validation error detected: Value '{n}' at 'maxResults' failed to satisfy constraint: Member must have value less than or equal to {max}"

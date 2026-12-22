@@ -85,7 +85,8 @@ impl<'a> Reader<'a> {
 
     fn chunks(&mut self, major: u8, info: u8) -> Result<Vec<u8>, String> {
         if info != 31 {
-            let n = self.uint(info)? as usize;
+            let n = usize::try_from(self.uint(info)?)
+                .map_err(|_| "unexpected end of CBOR data".to_string())?;
             return Ok(self.take(n)?.to_vec());
         }
         let mut out = Vec::new();
@@ -94,7 +95,8 @@ impl<'a> Reader<'a> {
             if b >> 5 != major || b & 0x1f == 31 {
                 return Err("invalid chunk in indefinite-length string".to_string());
             }
-            let n = self.uint(b & 0x1f)? as usize;
+            let n = usize::try_from(self.uint(b & 0x1f)?)
+                .map_err(|_| "unexpected end of CBOR data".to_string())?;
             out.extend_from_slice(self.take(n)?);
         }
         Ok(out)
@@ -369,7 +371,13 @@ fn untyped_map(entries: &[(Cbor, Cbor)]) -> Map<String, Value> {
 fn untyped(c: &Cbor) -> Value {
     match c {
         Cbor::Unsigned(n) => Value::from(*n),
-        Cbor::Negative(n) => Value::from(-1 - *n as i64),
+        Cbor::Negative(n) => {
+            let exact = -1i128 - i128::from(*n);
+            match i64::try_from(exact) {
+                Ok(i) => Value::from(i),
+                Err(_) => float_value(exact as f64),
+            }
+        }
         Cbor::Bytes(b) => Value::String(STANDARD.encode(b)),
         Cbor::Text(s) => Value::String(s.clone()),
         Cbor::Array(items) => Value::Array(items.iter().map(untyped).collect()),
@@ -382,16 +390,41 @@ fn untyped(c: &Cbor) -> Value {
 }
 
 fn int(v: &Value) -> Cbor {
-    let n = v
-        .as_i64()
-        .or_else(|| v.as_f64().map(|f| f as i64))
-        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-        .unwrap_or_default();
-    if n >= 0 {
-        Cbor::Unsigned(n as u64)
-    } else {
-        Cbor::Negative((-1 - n) as u64)
+    if let Some(n) = v.as_i64() {
+        return if n >= 0 {
+            Cbor::Unsigned(n as u64)
+        } else {
+            Cbor::Negative((-1i128 - i128::from(n)) as u64)
+        };
     }
+    if let Some(u) = v.as_u64() {
+        return Cbor::Unsigned(u);
+    }
+    if let Some(s) = v.as_str() {
+        if let Ok(u) = s.parse::<u64>() {
+            return Cbor::Unsigned(u);
+        }
+        if let Ok(i) = s.parse::<i128>() {
+            if i >= 0
+                && let Ok(u) = u64::try_from(i)
+            {
+                return Cbor::Unsigned(u);
+            }
+            if i < 0
+                && let Ok(mag) = u64::try_from(-1i128 - i)
+            {
+                return Cbor::Negative(mag);
+            }
+        }
+    }
+    if let Some(f) = v.as_f64().filter(|f| f.is_finite()) {
+        return if f >= 0.0 {
+            Cbor::Unsigned(f as u64)
+        } else {
+            Cbor::Negative((-1.0 - f).max(0.0) as u64)
+        };
+    }
+    Cbor::Unsigned(0)
 }
 
 fn float(v: &Value) -> Cbor {
@@ -606,6 +639,27 @@ mod tests {
 
         let huge_map = [0xbb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
         assert!(decode(&huge_map).is_err());
+
+        let huge_bytes = [0x5b, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
+        assert!(decode(&huge_bytes).is_err());
+    }
+
+    #[test]
+    fn preserves_64bit_unsigned_and_large_negative_cbor_integers() {
+        let neg_max = untyped(&Cbor::Negative(u64::MAX));
+        assert!(neg_max.as_f64().unwrap() < 0.0, "{neg_max}");
+        assert_eq!(
+            untyped(&Cbor::Negative(i64::MAX as u64)),
+            serde_json::json!(i64::MIN)
+        );
+
+        let big_u53 = 9_007_199_254_740_993_u64;
+        assert_eq!(int(&serde_json::json!(big_u53)), Cbor::Unsigned(big_u53));
+        assert_eq!(int(&serde_json::json!(u64::MAX)), Cbor::Unsigned(u64::MAX));
+        assert_eq!(
+            int(&serde_json::json!(i64::MIN)),
+            Cbor::Negative(i64::MAX as u64)
+        );
     }
 
     #[test]

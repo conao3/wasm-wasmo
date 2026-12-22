@@ -286,14 +286,11 @@ pub fn page_value(items: Vec<Value>, input: &Value, key: &str) -> Value {
         .and_then(|t| STANDARD.decode(t).ok())
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(items.len());
-    let max = input
-        .i64_field("MaxItems")
-        .map_or(100, |m| m.max(1) as usize);
-    let end = (start + max).min(items.len());
-    let mut out = json!({ key: items[start..end].to_vec(), "IsTruncated": end < items.len() });
-    if end < items.len() {
+        .unwrap_or(0);
+    let (slice, next) =
+        crate::service::paginate_slice(&items, start, input.i64_field("MaxItems"), 100);
+    let mut out = json!({ key: slice, "IsTruncated": next.is_some() });
+    if let Some(end) = next {
         out["Marker"] = json!(STANDARD.encode(end.to_string()));
     }
     out

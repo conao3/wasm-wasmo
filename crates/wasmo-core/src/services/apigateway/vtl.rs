@@ -754,7 +754,8 @@ fn step(v: &Value, st: &Step, scope: &Scope<'_>, vars: &HashMap<String, Value>) 
                 ("get", Value::Object(o)) => o.get(&text(&a0)).cloned().unwrap_or(Value::Null),
                 ("get", Value::Array(a)) => a0
                     .as_u64()
-                    .and_then(|i| a.get(i as usize))
+                    .and_then(|i| usize::try_from(i).ok())
+                    .and_then(|i| a.get(i))
                     .cloned()
                     .unwrap_or(Value::Null),
                 ("keySet", Value::Object(o)) => json!(o.keys().collect::<Vec<_>>()),
@@ -784,10 +785,10 @@ fn step(v: &Value, st: &Step, scope: &Scope<'_>, vars: &HashMap<String, Value>) 
                 ("split", Value::String(s)) => json!(s.split(&text(&a0)).collect::<Vec<_>>()),
                 ("substring", Value::String(s)) => {
                     let chars: Vec<char> = s.chars().collect();
-                    let start = a0.as_u64().unwrap_or(0) as usize;
+                    let start = usize::try_from(a0.as_u64().unwrap_or(0)).unwrap_or(chars.len());
                     let end = arg(args, 1, scope, vars)
                         .as_u64()
-                        .map_or(chars.len(), |e| e as usize);
+                        .map_or(chars.len(), |e| usize::try_from(e).unwrap_or(chars.len()));
                     json!(
                         chars
                             .get(start.min(chars.len())..end.min(chars.len()))

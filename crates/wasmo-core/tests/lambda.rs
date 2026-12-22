@@ -367,3 +367,51 @@ fn async_failures_reach_the_on_failure_destination() {
     assert_eq!(record["requestPayload"], json!({ "n": 1 }));
     assert_eq!(record["responsePayload"]["errorMessage"], "nope");
 }
+
+#[test]
+fn rejects_out_of_range_esm_batch_size_and_handles_large_pagination_limits() {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+
+    let mut m = Mock::new();
+    m.create("fn1");
+    let _ = m.sqs("CreateQueue", json!({ "QueueName": "q1" }));
+    let _ = m.sqs("CreateQueue", json!({ "QueueName": "q2" }));
+
+    for bad in [0_i64, 4_294_967_296_i64] {
+        let (status, err) = m.lambda(
+            "POST",
+            "/2015-03-31/event-source-mappings",
+            json!({
+                "EventSourceArn": "arn:aws:sqs:us-east-1:000000000000:q1",
+                "FunctionName": "fn1",
+                "BatchSize": bad,
+            }),
+        );
+        assert_eq!(status, 400, "{err}");
+    }
+
+    let (status, created) = m.lambda(
+        "POST",
+        "/2015-03-31/event-source-mappings",
+        json!({
+            "EventSourceArn": "arn:aws:sqs:us-east-1:000000000000:q1",
+            "FunctionName": "fn1",
+            "BatchSize": 5,
+        }),
+    );
+    assert_eq!(status, 202, "{created}");
+    let uuid = created["UUID"].as_str().unwrap();
+    let (status, err) = m.lambda(
+        "PUT",
+        &format!("/2015-03-31/event-source-mappings/{uuid}"),
+        json!({ "BatchSize": 4_294_967_296_i64 }),
+    );
+    assert_eq!(status, 400, "{err}");
+
+    let tok = STANDARD.encode("1");
+    for lim in [i64::from(u32::MAX), i64::from(u32::MAX) + 2] {
+        let listed = m.sqs("ListQueues", json!({ "NextToken": tok, "MaxResults": lim }));
+        assert_eq!(listed["QueueUrls"].as_array().unwrap().len(), 1);
+    }
+}

@@ -383,6 +383,33 @@ impl InputExt for Value {
     }
 }
 
+/// Converts a positive limit into `usize`, saturating values beyond 32-bit
+/// `wasm32` capacity instead of truncating.
+pub fn clamp_limit(limit: i64) -> usize {
+    usize::try_from(limit.max(1)).unwrap_or(usize::MAX)
+}
+
+/// Computes `(start, end)` indices within `0..=len` without `start + limit`
+/// overflow on 32-bit targets.
+pub fn page_bounds(len: usize, start: usize, limit: usize) -> (usize, usize) {
+    let s = start.min(len);
+    (s, s.saturating_add(limit).min(len))
+}
+
+/// Slices `items` from `start` for up to `limit` items (or `default_limit`
+/// when `limit` is `None`), returning the page and the next offset when more
+/// items remain.
+pub fn paginate_slice<T>(
+    items: &[T],
+    start: usize,
+    limit: Option<i64>,
+    default_limit: usize,
+) -> (&[T], Option<usize>) {
+    let lim = limit.map_or(default_limit, clamp_limit);
+    let (s, end) = page_bounds(items.len(), start, lim);
+    (&items[s..end], (end < items.len()).then_some(end))
+}
+
 #[macro_export]
 macro_rules! embedded_model {
     ($name:literal) => {{
@@ -395,4 +422,22 @@ macro_rules! embedded_model {
             )
         })
     }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pagination_saturates_large_limits_and_offsets() {
+        let items = [10, 20, 30];
+        for lim in [i64::from(u32::MAX), i64::from(u32::MAX) + 2, i64::MAX] {
+            let (slice, next) = paginate_slice(&items, 1, Some(lim), 10);
+            assert_eq!(slice, &[20, 30]);
+            assert_eq!(next, None);
+        }
+        let (slice, next) = paginate_slice(&items, usize::MAX, Some(usize::MAX as i64), 10);
+        assert!(slice.is_empty());
+        assert_eq!(next, None);
+    }
 }

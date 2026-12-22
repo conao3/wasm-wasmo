@@ -116,12 +116,13 @@ fn page(
         .and_then(|t| STANDARD.decode(t).ok())
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(items.len());
-    let limit = input.i64_field(key).map_or(default, |l| l.max(1) as usize);
-    let end = (start + limit).min(items.len());
-    let next = (end < items.len()).then(|| STANDARD.encode(end.to_string()));
-    (items[start..end].to_vec(), next)
+        .unwrap_or(0);
+    let (slice, next) =
+        crate::service::paginate_slice(&items, start, input.i64_field(key), default);
+    (
+        slice.to_vec(),
+        next.map(|end| STANDARD.encode(end.to_string())),
+    )
 }
 
 fn with_next(mut v: Value, next: Option<String>) -> Value {

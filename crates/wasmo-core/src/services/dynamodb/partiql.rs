@@ -641,7 +641,7 @@ fn select(region: &mut Region, s: &mut Stmt<'_>, input: &Value) -> Result<Value,
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
-    let limit = input.i64_field("Limit").map(|l| l.max(1) as usize);
+    let limit = input.i64_field("Limit").map(crate::service::clamp_limit);
     let mut matched = t
         .items
         .values()
