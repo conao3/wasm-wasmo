@@ -392,9 +392,12 @@ pub fn tokenize(kind: &str, input: &str) -> Result<Vec<Tok>, AwsError> {
     Ok(out)
 }
 
+const MAX_EXPR_DEPTH: usize = 128;
+
 pub struct Parser<'a> {
     toks: Vec<Tok>,
     pos: usize,
+    depth: usize,
     kind: &'static str,
     b: &'a mut Bindings,
 }
@@ -417,9 +420,18 @@ impl<'a> Parser<'a> {
         Self {
             toks,
             pos: 0,
+            depth: 0,
             kind,
             b,
         }
+    }
+
+    fn enter(&mut self) -> Result<(), AwsError> {
+        if self.depth >= MAX_EXPR_DEPTH {
+            return Err(self.error("Expression exceeds maximum nesting depth"));
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     fn peek(&self) -> &Tok {
@@ -586,17 +598,22 @@ impl<'a> Parser<'a> {
 
     fn not(&mut self) -> Result<Cond, AwsError> {
         if *self.peek() == Tok::Kw(Kw::Not) {
+            self.enter()?;
             self.next();
-            return Ok(Cond::Not(Box::new(self.not()?)));
+            let inner = self.not()?;
+            self.depth -= 1;
+            return Ok(Cond::Not(Box::new(inner)));
         }
         self.primary()
     }
 
     fn primary(&mut self) -> Result<Cond, AwsError> {
         if *self.peek() == Tok::LParen {
+            self.enter()?;
             self.next();
             let inner = self.condition()?;
             self.expect(Tok::RParen)?;
+            self.depth -= 1;
             return Ok(inner);
         }
         if let Tok::Ident(f) = self.peek().clone()
@@ -688,6 +705,7 @@ impl<'a> Parser<'a> {
         match self.peek().clone() {
             Tok::Value(_) => Ok(SetOperand::Value(self.value()?)),
             Tok::Ident(f) if *self.peek_at(1) == Tok::LParen => {
+                self.enter()?;
                 self.next();
                 self.next();
                 let out = match f.as_str() {
@@ -706,6 +724,7 @@ impl<'a> Parser<'a> {
                     }
                 };
                 self.expect(Tok::RParen)?;
+                self.depth -= 1;
                 Ok(out)
             }
             Tok::Ident(_) | Tok::Name(_) => Ok(SetOperand::Path(self.path()?)),

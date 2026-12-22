@@ -116,6 +116,14 @@ fn new_api(ctx: &mut Ctx<'_>, input: &Value) -> RestApi {
 
 /// Recomputes `path` of a resource and its descendants after a move or rename.
 fn repath(a: &mut RestApi, id: &str) {
+    let mut visited = std::collections::HashSet::new();
+    repath_inner(a, id, &mut visited);
+}
+
+fn repath_inner(a: &mut RestApi, id: &str, visited: &mut std::collections::HashSet<String>) {
+    if !visited.insert(id.to_string()) {
+        return;
+    }
     let Some(r) = a.resources.get(id) else {
         return;
     };
@@ -146,7 +154,7 @@ fn repath(a: &mut RestApi, id: &str) {
         .map(|(k, _)| k.clone())
         .collect();
     for c in children {
-        repath(a, &c);
+        repath_inner(a, &c, visited);
     }
 }
 
@@ -371,12 +379,36 @@ pub(super) fn call(
         }
         "UpdateResource" => {
             let a = api(region, ctx, input)?;
-            let r = resource(a, input)?;
-            patch(&mut r.info, input)?;
             let id = input
                 .str_field("resourceId")
                 .unwrap_or_default()
                 .to_string();
+            let mut updated = resource(a, input)?.info.clone();
+            patch(&mut updated, input)?;
+            let is_root = a.info.get("rootResourceId").and_then(Value::as_str) == Some(id.as_str());
+            if !is_root {
+                let Some(new_parent) = updated.get("parentId").and_then(Value::as_str) else {
+                    return Err(bad_request("Parent resource identifier cannot be empty"));
+                };
+                if new_parent == id || !a.resources.contains_key(new_parent) {
+                    return Err(bad_request("Invalid parent resource identifier specified"));
+                }
+                let mut cur = Some(new_parent);
+                let mut seen = std::collections::HashSet::new();
+                while let Some(pid) = cur {
+                    if pid == id || !seen.insert(pid) {
+                        return Err(bad_request("Resource parentId cannot form a cycle"));
+                    }
+                    cur = a
+                        .resources
+                        .get(pid)
+                        .and_then(|p| p.info.get("parentId"))
+                        .and_then(Value::as_str);
+                }
+            }
+            if let Some(r) = a.resources.get_mut(&id) {
+                r.info = updated;
+            }
             repath(a, &id);
             resource_view(&a.resources[&id], false)
         }

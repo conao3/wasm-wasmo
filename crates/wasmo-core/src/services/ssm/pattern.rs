@@ -1,20 +1,15 @@
+use std::fmt::Write;
+
+use regex_lite::Regex;
+
+const MAX_PATTERN_DEPTH: usize = 128;
+
 #[derive(Debug, Clone)]
 enum ClassItem {
     Range(char, char),
     Digit(bool),
     Word(bool),
     Space(bool),
-}
-
-impl ClassItem {
-    fn matches(&self, c: char) -> bool {
-        match *self {
-            ClassItem::Range(lo, hi) => lo <= c && c <= hi,
-            ClassItem::Digit(neg) => c.is_ascii_digit() != neg,
-            ClassItem::Word(neg) => (c.is_ascii_alphanumeric() || c == '_') != neg,
-            ClassItem::Space(neg) => c.is_whitespace() != neg,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -34,25 +29,15 @@ enum Node {
     },
 }
 
-impl Node {
-    fn single(&self, c: char) -> Option<bool> {
-        match self {
-            Node::Char(x) => Some(*x == c),
-            Node::Any => Some(c != '\n'),
-            Node::Class(items, neg) => Some(items.iter().any(|i| i.matches(c)) != *neg),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct Pattern {
-    root: Vec<Node>,
+    regex: Regex,
 }
 
 struct Parser<'a> {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
     source: &'a str,
 }
 
@@ -99,10 +84,24 @@ impl Parser<'_> {
             Some('?') => (0, Some(1)),
             Some('{') if self.brace_ahead() => {
                 self.pos += 1;
-                let min = self.number().unwrap_or(0);
+                let min = self.number().ok_or_else(|| {
+                    format!(
+                        "Illegal repetition range near index {} in {}",
+                        self.pos, self.source
+                    )
+                })?;
                 let max = if self.peek() == Some(',') {
                     self.pos += 1;
-                    self.number()
+                    if self.peek() == Some('}') {
+                        None
+                    } else {
+                        Some(self.number().ok_or_else(|| {
+                            format!(
+                                "Illegal repetition range near index {} in {}",
+                                self.pos, self.source
+                            )
+                        })?)
+                    }
                 } else {
                     Some(min)
                 };
@@ -167,13 +166,18 @@ impl Parser<'_> {
             Some('$') => Ok(Node::End),
             Some('.') => Ok(Node::Any),
             Some('(') => {
+                if self.depth >= MAX_PATTERN_DEPTH {
+                    return self.fail("Pattern exceeds maximum group nesting depth");
+                }
                 if self.peek() == Some('?') {
                     self.pos += 1;
                     if self.next() != Some(':') {
                         return self.fail("Unknown group type");
                     }
                 }
+                self.depth += 1;
                 let alts = self.alternation()?;
+                self.depth -= 1;
                 if self.next() != Some(')') {
                     return self.fail("Unclosed group");
                 }
@@ -276,109 +280,106 @@ impl Parser<'_> {
     }
 }
 
-struct Matcher<'a> {
-    text: &'a [char],
+fn push_escaped_char(out: &mut String, c: char) {
+    match c {
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\u{c}' => out.push_str("\\f"),
+        '\0' => out.push_str("\\x00"),
+        '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' => {
+            out.push('\\');
+            out.push(c);
+        }
+        _ => out.push(c),
+    }
 }
 
-type Cont<'k> = &'k mut dyn FnMut(usize) -> bool;
-
-impl Matcher<'_> {
-    fn is_word(&self, pos: usize) -> bool {
-        self.text
-            .get(pos)
-            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
-    }
-
-    fn seq(&self, seq: &[Node], pos: usize, k: Cont<'_>) -> bool {
-        match seq.split_first() {
-            None => k(pos),
-            Some((first, rest)) => self.node(first, pos, &mut |p| self.seq(rest, p, k)),
+fn push_class_char(out: &mut String, c: char) {
+    match c {
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\u{c}' => out.push_str("\\f"),
+        '\0' => out.push_str("\\x00"),
+        '\\' | '[' | ']' | '-' | '^' | '&' | '~' => {
+            out.push('\\');
+            out.push(c);
         }
+        _ => out.push(c),
     }
+}
 
-    fn node(&self, node: &Node, pos: usize, k: Cont<'_>) -> bool {
-        match node {
-            Node::Start => pos == 0 && k(pos),
-            Node::End => pos == self.text.len() && k(pos),
-            Node::WordBoundary(want) => {
-                let at = pos > 0 && self.is_word(pos - 1) != self.is_word(pos)
-                    || pos == 0 && self.is_word(0);
-                at == *want && k(pos)
+fn emit_node(node: &Node, out: &mut String) {
+    match node {
+        Node::Char(c) => push_escaped_char(out, *c),
+        Node::Any => out.push('.'),
+        Node::Start => out.push_str("\\A"),
+        Node::End => out.push_str("\\z"),
+        Node::WordBoundary(true) => out.push_str("\\b"),
+        Node::WordBoundary(false) => out.push_str("\\B"),
+        Node::Class(items, neg) => {
+            out.push('[');
+            if *neg {
+                out.push('^');
             }
-            Node::Alt(alts) => alts.iter().any(|alt| self.seq(alt, pos, k)),
-            Node::Repeat {
-                node,
-                min,
-                max,
-                greedy,
-            } => {
-                if node.single('a').is_some() {
-                    self.repeat_single(node, *min, *max, *greedy, pos, k)
-                } else {
-                    self.repeat(node, *min, *max, *greedy, 0, pos, k)
+            for item in items {
+                match *item {
+                    ClassItem::Range(lo, hi) if lo == hi => push_class_char(out, lo),
+                    ClassItem::Range(lo, hi) => {
+                        push_class_char(out, lo);
+                        out.push('-');
+                        push_class_char(out, hi);
+                    }
+                    ClassItem::Digit(false) => out.push_str("\\d"),
+                    ClassItem::Digit(true) => out.push_str("\\D"),
+                    ClassItem::Word(false) => out.push_str("\\w"),
+                    ClassItem::Word(true) => out.push_str("\\W"),
+                    ClassItem::Space(false) => out.push_str("\\s"),
+                    ClassItem::Space(true) => out.push_str("\\S"),
                 }
             }
-            single => {
-                self.text
-                    .get(pos)
-                    .is_some_and(|c| single.single(*c) == Some(true))
-                    && k(pos + 1)
+            out.push(']');
+        }
+        Node::Alt(alts) => {
+            out.push_str("(?:");
+            for (i, seq) in alts.iter().enumerate() {
+                if i > 0 {
+                    out.push('|');
+                }
+                for n in seq {
+                    emit_node(n, out);
+                }
+            }
+            out.push(')');
+        }
+        Node::Repeat {
+            node,
+            min,
+            max,
+            greedy,
+        } => {
+            out.push_str("(?:");
+            emit_node(node, out);
+            out.push(')');
+            match (*min, *max) {
+                (0, None) => out.push('*'),
+                (1, None) => out.push('+'),
+                (0, Some(1)) => out.push('?'),
+                (m, Some(n)) if m == n => {
+                    let _ = write!(out, "{{{m}}}");
+                }
+                (m, None) => {
+                    let _ = write!(out, "{{{m},}}");
+                }
+                (m, Some(n)) => {
+                    let _ = write!(out, "{{{m},{n}}}");
+                }
+            }
+            if !greedy {
+                out.push('?');
             }
         }
-    }
-
-    fn repeat_single(
-        &self,
-        node: &Node,
-        min: usize,
-        max: Option<usize>,
-        greedy: bool,
-        pos: usize,
-        k: Cont<'_>,
-    ) -> bool {
-        let limit = max.unwrap_or(usize::MAX);
-        let mut n = 0;
-        while n < limit
-            && self
-                .text
-                .get(pos + n)
-                .is_some_and(|c| node.single(*c) == Some(true))
-        {
-            n += 1;
-        }
-        if n < min {
-            return false;
-        }
-        if greedy {
-            (min..=n).rev().any(|j| k(pos + j))
-        } else {
-            (min..=n).any(|j| k(pos + j))
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn repeat(
-        &self,
-        node: &Node,
-        min: usize,
-        max: Option<usize>,
-        greedy: bool,
-        count: usize,
-        pos: usize,
-        k: Cont<'_>,
-    ) -> bool {
-        let can_more = max.is_none_or(|m| count < m);
-        if count >= min && !greedy && k(pos) {
-            return true;
-        }
-        if can_more
-            && self.node(node, pos, &mut |p| {
-                (p != pos || count < min) && self.repeat(node, min, max, greedy, count + 1, p, k)
-            })
-        {
-            return true;
-        }
-        count >= min && greedy && k(pos)
     }
 }
 
@@ -387,22 +388,22 @@ impl Pattern {
         let mut parser = Parser {
             chars: source.chars().collect(),
             pos: 0,
+            depth: 0,
             source,
         };
         let alts = parser.alternation()?;
         if parser.pos < parser.chars.len() {
             return parser.fail("Unmatched closing ')'");
         }
-        Ok(Self {
-            root: vec![Node::Alt(alts)],
-        })
+        let mut rendered = String::from("\\A");
+        emit_node(&Node::Alt(alts), &mut rendered);
+        rendered.push_str("\\z");
+        let regex = Regex::new(&rendered).map_err(|e| format!("Invalid pattern: {e}"))?;
+        Ok(Self { regex })
     }
 
     pub fn full_match(&self, text: &str) -> bool {
-        let chars: Vec<char> = text.chars().collect();
-        let m = Matcher { text: &chars };
-        let len = chars.len();
-        m.seq(&self.root, 0, &mut |p| p == len)
+        self.regex.is_match(text)
     }
 }
 
@@ -442,16 +443,20 @@ mod tests {
     }
 
     #[test]
-    fn long_inputs_do_not_recurse_per_character() {
+    fn long_inputs_and_redos_patterns_finish_in_linear_time() {
         let text = "a".repeat(8192);
         assert!(full("^[a-z]*$", &text));
         assert!(full(".+", &text));
+        assert!(!full("(a+)+b", &"a".repeat(100)));
+        assert!(full("(ab)+", &"ab".repeat(4096)));
     }
 
     #[test]
-    fn rejects_invalid_patterns() {
+    fn rejects_invalid_and_overly_nested_patterns() {
         for p in ["(", "[a-", "*a", "a**", "\\q", "a)", "[z-a]", "x{3,1}"] {
             assert!(Pattern::compile(p).is_err(), "{p}");
         }
+        let deep = format!("{}a{}", "(".repeat(200), ")".repeat(200));
+        assert!(Pattern::compile(&deep).is_err());
     }
 }

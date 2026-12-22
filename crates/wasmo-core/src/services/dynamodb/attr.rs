@@ -12,6 +12,8 @@ use super::validation;
 
 pub type Item = BTreeMap<String, Attr>;
 
+const MAX_ATTR_DEPTH: usize = 32;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Attr {
     S(String),
@@ -46,6 +48,10 @@ fn str_list(v: &Value) -> Vec<&str> {
 
 impl Attr {
     pub fn from_value(v: &Value) -> Result<Self, AwsError> {
+        Self::from_value_depth(v, 0)
+    }
+
+    fn from_value_depth(v: &Value, depth: usize) -> Result<Self, AwsError> {
         let obj = v.as_object().ok_or_else(|| {
             validation("Supplied AttributeValue is empty, must contain exactly one of the supported datatypes")
         })?;
@@ -94,15 +100,31 @@ impl Attr {
                 check_set("binary", &items)?;
                 Attr::Bs(items)
             }
-            "M" => Attr::M(item_from_value(x)?),
-            "L" => Attr::L(
-                x.as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or_default()
-                    .iter()
-                    .map(Attr::from_value)
-                    .collect::<Result<_, _>>()?,
-            ),
+            "M" => {
+                let next = depth + 1;
+                if next > MAX_ATTR_DEPTH {
+                    return Err(validation(
+                        "Attribute value exceeds maximum allowed nesting depth of 32",
+                    ));
+                }
+                Attr::M(item_from_value_depth(x, next)?)
+            }
+            "L" => {
+                let next = depth + 1;
+                if next > MAX_ATTR_DEPTH {
+                    return Err(validation(
+                        "Attribute value exceeds maximum allowed nesting depth of 32",
+                    ));
+                }
+                Attr::L(
+                    x.as_array()
+                        .map(Vec::as_slice)
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|elem| Attr::from_value_depth(elem, next))
+                        .collect::<Result<_, _>>()?,
+                )
+            }
             other => {
                 return Err(validation(format!(
                     "Supplied AttributeValue has an unsupported datatype: {other}"
@@ -303,10 +325,14 @@ fn check_set<T: PartialEq>(kind: &str, items: &[T]) -> Result<(), AwsError> {
 }
 
 pub fn item_from_value(v: &Value) -> Result<Item, AwsError> {
+    item_from_value_depth(v, 0)
+}
+
+fn item_from_value_depth(v: &Value, depth: usize) -> Result<Item, AwsError> {
     v.as_object()
         .into_iter()
         .flatten()
-        .map(|(k, x)| Ok((k.clone(), Attr::from_value(x)?)))
+        .map(|(k, x)| Ok((k.clone(), Attr::from_value_depth(x, depth)?)))
         .collect()
 }
 

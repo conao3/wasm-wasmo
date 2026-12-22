@@ -428,3 +428,46 @@ fn batch_operations_validate_before_writing() {
     );
     assert_eq!(got["Responses"]["music"], json!([{"year": {"N": "2001"}}]));
 }
+
+#[test]
+fn rejects_deeply_nested_expressions_and_attributes() {
+    let mut c = with_table();
+    let deep_parens = format!("{}artist = :v{}", "(".repeat(10_000), ")".repeat(10_000));
+    let err = c.fail(
+        "Scan",
+        json!({
+            "TableName": "music",
+            "FilterExpression": deep_parens,
+            "ExpressionAttributeValues": { ":v": { "S": "acme" } },
+        }),
+    );
+    assert_eq!(err["__type"], "ValidationException");
+
+    let deep_not = format!("{}artist = :v", "NOT ".repeat(10_000));
+    let err = c.fail(
+        "Scan",
+        json!({
+            "TableName": "music",
+            "FilterExpression": deep_not,
+            "ExpressionAttributeValues": { ":v": { "S": "acme" } },
+        }),
+    );
+    assert_eq!(err["__type"], "ValidationException");
+
+    let mut nested = json!({ "S": "leaf" });
+    for _ in 0..40 {
+        nested = json!({ "L": [nested] });
+    }
+    let err = c.fail(
+        "PutItem",
+        json!({
+            "TableName": "music",
+            "Item": {
+                "artist": { "S": "deep" },
+                "song": { "S": "1" },
+                "payload": nested,
+            }
+        }),
+    );
+    assert_eq!(err["__type"], "ValidationException");
+}

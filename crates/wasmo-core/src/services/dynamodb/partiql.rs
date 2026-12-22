@@ -212,6 +212,13 @@ impl<'p> Stmt<'p> {
     }
 
     fn literal(&mut self) -> Result<Attr, AwsError> {
+        self.literal_depth(0)
+    }
+
+    fn literal_depth(&mut self, depth: usize) -> Result<Attr, AwsError> {
+        if depth > 32 {
+            return Err(validation("PartiQL literal exceeds maximum nesting depth"));
+        }
         let t = self
             .toks
             .get(self.pos)
@@ -235,7 +242,7 @@ impl<'p> Stmt<'p> {
                         };
                         self.pos += 1;
                         self.expect_sym(":")?;
-                        let v = self.literal()?;
+                        let v = self.literal_depth(depth + 1)?;
                         m.insert(k, v);
                         if self.eat_sym("}") {
                             break;
@@ -249,7 +256,7 @@ impl<'p> Stmt<'p> {
                 let mut l = Vec::new();
                 if !self.eat_sym("]") {
                     loop {
-                        l.push(self.literal()?);
+                        l.push(self.literal_depth(depth + 1)?);
                         if self.eat_sym("]") {
                             break;
                         }
@@ -261,7 +268,7 @@ impl<'p> Stmt<'p> {
             PTok::Sym("<<") => {
                 let mut items = Vec::new();
                 loop {
-                    items.push(self.literal()?);
+                    items.push(self.literal_depth(depth + 1)?);
                     if self.eat_sym(">>") {
                         break;
                     }

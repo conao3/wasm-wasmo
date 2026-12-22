@@ -36,9 +36,11 @@ pub enum Cbor {
 struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 const BREAK: u8 = 0xff;
+const MAX_CBOR_DEPTH: usize = 128;
 
 impl<'a> Reader<'a> {
     fn byte(&mut self) -> Result<u8, String> {
@@ -107,34 +109,68 @@ impl<'a> Reader<'a> {
             2 => Cbor::Bytes(self.chunks(2, info)?),
             3 => Cbor::Text(String::from_utf8(self.chunks(3, info)?).map_err(|e| e.to_string())?),
             4 => {
-                let mut items = Vec::new();
-                if info == 31 {
+                if self.depth >= MAX_CBOR_DEPTH {
+                    return Err("CBOR nesting depth limit exceeded".to_string());
+                }
+                self.depth += 1;
+                let items = if info == 31 {
+                    let mut items = Vec::new();
                     while !self.peek_break() {
                         items.push(self.value()?);
                     }
+                    items
                 } else {
-                    for _ in 0..self.uint(info)? {
+                    let count = self.uint(info)?;
+                    let remaining = self.buf.len().saturating_sub(self.pos);
+                    if count > remaining as u64 {
+                        return Err("unexpected end of CBOR data".to_string());
+                    }
+                    let count = count as usize;
+                    let mut items = Vec::with_capacity(count.min(1024));
+                    for _ in 0..count {
                         items.push(self.value()?);
                     }
-                }
+                    items
+                };
+                self.depth -= 1;
                 Cbor::Array(items)
             }
             5 => {
-                let mut entries = Vec::new();
-                if info == 31 {
+                if self.depth >= MAX_CBOR_DEPTH {
+                    return Err("CBOR nesting depth limit exceeded".to_string());
+                }
+                self.depth += 1;
+                let entries = if info == 31 {
+                    let mut entries = Vec::new();
                     while !self.peek_break() {
                         entries.push((self.value()?, self.value()?));
                     }
+                    entries
                 } else {
-                    for _ in 0..self.uint(info)? {
+                    let count = self.uint(info)?;
+                    let remaining = self.buf.len().saturating_sub(self.pos);
+                    if count > (remaining / 2) as u64 {
+                        return Err("unexpected end of CBOR data".to_string());
+                    }
+                    let count = count as usize;
+                    let mut entries = Vec::with_capacity(count.min(1024));
+                    for _ in 0..count {
                         entries.push((self.value()?, self.value()?));
                     }
-                }
+                    entries
+                };
+                self.depth -= 1;
                 Cbor::Map(entries)
             }
             6 => {
+                if self.depth >= MAX_CBOR_DEPTH {
+                    return Err("CBOR nesting depth limit exceeded".to_string());
+                }
                 let tag = self.uint(info)?;
-                Cbor::Tag(tag, Box::new(self.value()?))
+                self.depth += 1;
+                let inner = self.value()?;
+                self.depth -= 1;
+                Cbor::Tag(tag, Box::new(inner))
             }
             _ => match info {
                 20 => Cbor::Bool(false),
@@ -167,7 +203,11 @@ fn half_to_f64(h: u16) -> f64 {
 }
 
 pub fn decode(buf: &[u8]) -> Result<Cbor, String> {
-    let mut r = Reader { buf, pos: 0 };
+    let mut r = Reader {
+        buf,
+        pos: 0,
+        depth: 0,
+    };
     let v = r.value()?;
     if r.pos != buf.len() {
         return Err("trailing bytes after CBOR data item".to_string());
@@ -553,6 +593,19 @@ mod tests {
                 (Cbor::Text("c".to_string()), Cbor::Float(1.5)),
             ])
         );
+    }
+
+    #[test]
+    fn rejects_excessive_nesting_and_amplified_lengths() {
+        let mut deep_tags = vec![0xc1; 200];
+        deep_tags.push(0x00);
+        assert!(decode(&deep_tags).is_err());
+
+        let huge_array = [0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        assert!(decode(&huge_array).is_err());
+
+        let huge_map = [0xbb, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        assert!(decode(&huge_map).is_err());
     }
 
     #[test]

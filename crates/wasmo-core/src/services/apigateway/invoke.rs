@@ -675,15 +675,37 @@ fn validate(
     Ok(())
 }
 
+const MAX_SCHEMA_DEPTH: usize = 64;
+
 /// The JSON Schema draft 4 keywords request models commonly use.
 fn schema_ok(v: &Value, s: &Value, root: &Value) -> bool {
+    let mut active_refs = std::collections::HashSet::new();
+    schema_ok_inner(v, s, root, &mut active_refs, 0)
+}
+
+fn schema_ok_inner(
+    v: &Value,
+    s: &Value,
+    root: &Value,
+    active_refs: &mut std::collections::HashSet<(usize, String)>,
+    depth: usize,
+) -> bool {
+    if depth > MAX_SCHEMA_DEPTH {
+        return false;
+    }
     if let Some(r) = s.get("$ref").and_then(Value::as_str) {
+        let key = (std::ptr::from_ref(v) as usize, r.to_string());
+        if !active_refs.insert(key.clone()) {
+            return false;
+        }
+        let empty = json!({});
         let target = r
             .strip_prefix("#/definitions/")
             .and_then(|n| root.get("definitions")?.get(n))
-            .cloned()
-            .unwrap_or(json!({}));
-        return schema_ok(v, &target, root);
+            .unwrap_or(&empty);
+        let ok = schema_ok_inner(v, target, root, active_refs, depth + 1);
+        active_refs.remove(&key);
+        return ok;
     }
     if let Some(t) = s.get("type") {
         let types: Vec<&str> = match t {
@@ -755,13 +777,16 @@ fn schema_ok(v: &Value, s: &Value, root: &Value) -> bool {
             .into_iter()
             .flatten()
         {
-            if o.get(k).is_some_and(|x| !schema_ok(x, ps, root)) {
+            if o.get(k)
+                .is_some_and(|x| !schema_ok_inner(x, ps, root, active_refs, depth + 1))
+            {
                 return false;
             }
         }
     }
     if let (Some(a), Some(items)) = (v.as_array(), s.get("items"))
-        && a.iter().any(|x| !schema_ok(x, items, root))
+        && a.iter()
+            .any(|x| !schema_ok_inner(x, items, root, active_refs, depth + 1))
     {
         return false;
     }
@@ -771,12 +796,14 @@ fn schema_ok(v: &Value, s: &Value, root: &Value) -> bool {
         .into_iter()
         .flatten()
     {
-        if !schema_ok(v, all, root) {
+        if !schema_ok_inner(v, all, root, active_refs, depth + 1) {
             return false;
         }
     }
     if let Some(any) = s.get("anyOf").and_then(Value::as_array)
-        && !any.iter().any(|x| schema_ok(v, x, root))
+        && !any
+            .iter()
+            .any(|x| schema_ok_inner(v, x, root, active_refs, depth + 1))
     {
         return false;
     }

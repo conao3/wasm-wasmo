@@ -420,3 +420,99 @@ fn deployments_snapshot_and_control_plane() {
     );
     assert_eq!(keys["item"][0]["id"], key["id"]);
 }
+
+#[test]
+fn rejects_cyclic_schema_refs_and_cyclic_resource_parents() {
+    let mut m = Mock::new();
+    let api = gw(&mut m, "POST", "/restapis", json!({ "name": "cycles" }));
+    let id = api["id"].as_str().unwrap().to_string();
+    let root = api["rootResourceId"].as_str().unwrap().to_string();
+    let parent = resource(&mut m, &id, &root, "a");
+    let child = resource(&mut m, &id, &parent, "b");
+
+    let (status, err) = m.rest(
+        "apigateway",
+        "PATCH",
+        &format!("/restapis/{id}/resources/{parent}"),
+        json!({
+            "patchOperations": [
+                { "op": "replace", "path": "/parentId", "value": child }
+            ]
+        }),
+    );
+    assert_eq!(status, 400, "{err}");
+
+    let (status, err) = m.rest(
+        "apigateway",
+        "PATCH",
+        &format!("/restapis/{id}/resources/{parent}"),
+        json!({
+            "patchOperations": [
+                { "op": "replace", "path": "/parentId", "value": parent }
+            ]
+        }),
+    );
+    assert_eq!(status, 400, "{err}");
+
+    let validator = gw(
+        &mut m,
+        "POST",
+        &format!("/restapis/{id}/requestvalidators"),
+        json!({ "name": "body-only", "validateRequestBody": true }),
+    );
+    gw(
+        &mut m,
+        "POST",
+        &format!("/restapis/{id}/models"),
+        json!({
+            "name": "Cyclic",
+            "contentType": "application/json",
+            "schema": json!({
+                "$ref": "#/definitions/Loop",
+                "definitions": {
+                    "Loop": { "$ref": "#/definitions/Loop" }
+                }
+            }).to_string(),
+        }),
+    );
+    method(
+        &mut m,
+        &id,
+        &parent,
+        "POST",
+        json!({
+            "requestValidatorId": validator["id"],
+            "requestModels": { "application/json": "Cyclic" },
+        }),
+    );
+    integration(
+        &mut m,
+        &id,
+        &parent,
+        "POST",
+        json!({
+            "type": "MOCK",
+            "requestTemplates": { "application/json": "{\"statusCode\": 200}" },
+        }),
+    );
+    let dep = gw(
+        &mut m,
+        "POST",
+        &format!("/restapis/{id}/deployments"),
+        json!({}),
+    );
+    gw(
+        &mut m,
+        "POST",
+        &format!("/restapis/{id}/stages"),
+        json!({ "stageName": "v1", "deploymentId": dep["id"] }),
+    );
+
+    let res = m.raw(
+        "POST",
+        &format!("http://{id}.execute-api.us-east-1.amazonaws.com/v1/a"),
+        vec![("content-type", "application/json")],
+        b"{}",
+    );
+    assert_eq!(res.status, 400, "{}", body(&res));
+}
