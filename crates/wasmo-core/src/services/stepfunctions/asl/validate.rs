@@ -122,6 +122,56 @@ fn machine(def: &Value, at: &str, out: &mut Vec<Diagnostic>) {
                 template(t, &format!("{loc}/{key}"), out);
             }
         }
+        if let Some(retry) = state.get("Retry") {
+            match retry.as_array() {
+                None => schema(
+                    out,
+                    format!("{loc}/Retry"),
+                    "The field 'Retry' must be an array",
+                ),
+                Some(retriers) => {
+                    for (i, r) in retriers.iter().enumerate() {
+                        let rloc = format!("{loc}/Retry[{i}]");
+                        if let Some(iv) = r.get("IntervalSeconds")
+                            && !iv.as_i64().is_some_and(|n| (1..=99_999_999).contains(&n))
+                        {
+                            schema(
+                                out,
+                                format!("{rloc}/IntervalSeconds"),
+                                "IntervalSeconds must be an integer >= 1",
+                            );
+                        }
+                        if let Some(br) = r.get("BackoffRate")
+                            && !br.as_f64().is_some_and(|f| f.is_finite() && f >= 1.0)
+                        {
+                            schema(
+                                out,
+                                format!("{rloc}/BackoffRate"),
+                                "BackoffRate must be a number >= 1.0",
+                            );
+                        }
+                        if let Some(ma) = r.get("MaxAttempts")
+                            && !ma.as_i64().is_some_and(|n| (0..=99_999_999).contains(&n))
+                        {
+                            schema(
+                                out,
+                                format!("{rloc}/MaxAttempts"),
+                                "MaxAttempts must be a non-negative integer",
+                            );
+                        }
+                        if let Some(md) = r.get("MaxDelaySeconds")
+                            && !md.as_i64().is_some_and(|n| (1..=99_999_999).contains(&n))
+                        {
+                            schema(
+                                out,
+                                format!("{rloc}/MaxDelaySeconds"),
+                                "MaxDelaySeconds must be an integer >= 1",
+                            );
+                        }
+                    }
+                }
+            }
+        }
         for (i, c) in state
             .get("Catch")
             .and_then(Value::as_array)

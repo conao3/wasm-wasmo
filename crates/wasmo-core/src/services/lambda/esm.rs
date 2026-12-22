@@ -663,14 +663,14 @@ impl Lambda {
                     cursor.retries = 0;
                     return Vec::new();
                 }
+                let next_restart = partial.or_else(|| sequences.first().cloned());
+                if next_restart != sequences.first().cloned() {
+                    cursor.retries = 0;
+                }
                 cursor.retries += 1;
                 if max_retries < 0 || cursor.retries <= max_retries {
                     cursor.blocked = tick;
-                    if let Some(seq) = partial {
-                        cursor.restart_at = Some(seq);
-                    } else {
-                        cursor.restart_at = sequences.first().cloned();
-                    }
+                    cursor.restart_at = next_restart;
                     return Vec::new();
                 }
                 let count = cursor.retries as u32;

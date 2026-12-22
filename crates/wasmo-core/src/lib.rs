@@ -104,6 +104,11 @@ impl<E: Env> Emulator<E> {
             .header("x-amz-target")
             .and_then(|t| t.split_once('.'))
             .map(|(p, _)| p);
+        let prefix_known = target_prefix.is_some_and(|p| {
+            self.services.iter().any(|s| {
+                s.signing_name() == name && s.model().metadata.target_prefix.as_deref() == Some(p)
+            })
+        });
         let matched_index = self.services.iter().position(|s| {
             s.signing_name() == name
                 && s.accepts(req)
@@ -115,15 +120,18 @@ impl<E: Env> Emulator<E> {
             (None, Some(prefix)) => {
                 let model = self.services[fallback_index].model();
                 let protocol = request_protocol(model, req);
+                let message = if prefix_known {
+                    format!(
+                        "wasmo: service '{name}' rejected request for X-Amz-Target prefix '{prefix}'"
+                    )
+                } else {
+                    format!("wasmo: unknown X-Amz-Target prefix '{prefix}'")
+                };
                 let mut res = serialize_error(
                     model,
                     protocol,
                     None,
-                    &AwsError::new(
-                        400,
-                        "UnknownOperationException",
-                        format!("wasmo: unknown X-Amz-Target prefix '{prefix}'"),
-                    ),
+                    &AwsError::new(400, "UnknownOperationException", message),
                     &request_id,
                 );
                 stamp(&mut res, protocol, request_id);

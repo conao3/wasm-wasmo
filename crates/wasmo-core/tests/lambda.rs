@@ -415,3 +415,90 @@ fn rejects_out_of_range_esm_batch_size_and_handles_large_pagination_limits() {
         assert_eq!(listed["QueueUrls"].as_array().unwrap().len(), 1);
     }
 }
+
+#[test]
+fn stream_esm_partial_batch_failure_resets_retry_budget_on_advance() {
+    let mut m = Mock::new();
+    m.create("stream-worker");
+
+    let kinesis = |m: &mut Mock, op: &str, body: Value| -> Value {
+        let res = m.request(
+            "kinesis",
+            "POST",
+            "/",
+            vec![
+                ("content-type", "application/x-amz-json-1.1".into()),
+                ("x-amz-target", format!("Kinesis_20131202.{op}")),
+            ],
+            body.to_string().into_bytes(),
+        );
+        assert_eq!(
+            res.status,
+            200,
+            "{op}: {}",
+            String::from_utf8_lossy(&res.body)
+        );
+        serde_json::from_slice(&res.body).unwrap_or(Value::Null)
+    };
+
+    kinesis(
+        &mut m,
+        "CreateStream",
+        json!({ "StreamName": "events", "ShardCount": 1 }),
+    );
+    let stream_arn = kinesis(
+        &mut m,
+        "DescribeStreamSummary",
+        json!({ "StreamName": "events" }),
+    )["StreamDescriptionSummary"]["StreamARN"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for data in ["one", "two", "three"] {
+        kinesis(
+            &mut m,
+            "PutRecord",
+            json!({
+                "StreamName": "events",
+                "PartitionKey": "pk",
+                "Data": STANDARD.encode(data),
+            }),
+        );
+    }
+
+    let attempt = Rc::new(RefCell::new(0usize));
+    let attempt_cl = attempt.clone();
+    m.register("stream-worker", move |event, _| {
+        let mut n = attempt_cl.borrow_mut();
+        *n += 1;
+        let recs = event["Records"].as_array().unwrap();
+        let seq = |idx: usize| recs[idx]["kinesis"]["sequenceNumber"].as_str().unwrap();
+        let failures = match *n {
+            1 | 2 => vec![json!({ "itemIdentifier": seq(0) })],
+            3 => vec![json!({ "itemIdentifier": seq(1) })],
+            4 | 5 => vec![json!({ "itemIdentifier": seq(0) })],
+            _ => Vec::new(),
+        };
+        Ok(json!({ "batchItemFailures": failures }))
+    });
+
+    let (status, esm) = m.lambda(
+        "POST",
+        "/2015-03-31/event-source-mappings",
+        json!({
+            "FunctionName": "stream-worker",
+            "EventSourceArn": stream_arn,
+            "StartingPosition": "TRIM_HORIZON",
+            "BatchSize": 3,
+            "MaximumRetryAttempts": 2,
+            "FunctionResponseTypes": ["ReportBatchItemFailures"],
+        }),
+    );
+    assert_eq!(status, 202, "{esm}");
+
+    for _ in 0..6 {
+        kinesis(&mut m, "ListStreams", json!({}));
+    }
+    assert_eq!(*attempt.borrow(), 5);
+}

@@ -60,7 +60,7 @@ pub fn sync(region: &mut Region, ctx: &Ctx<'_>) {
         };
         let arn = format!("{}/stream/{label}", table_arn(ctx, &t.name));
         live.push(arn.clone());
-        region.streams.entry(arn.clone()).or_insert_with(|| {
+        let entry = region.streams.entry(arn.clone()).or_insert_with(|| {
             let created = ctx.now_ms();
             Stream {
                 arn,
@@ -74,6 +74,8 @@ pub fn sync(region: &mut Region, ctx: &Ctx<'_>) {
                 records: Vec::new(),
             }
         });
+        entry.enabled = true;
+        entry.view = view.clone();
     }
     for s in region.streams.values_mut() {
         if !live.contains(&s.arn) {

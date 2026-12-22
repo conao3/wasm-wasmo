@@ -260,6 +260,25 @@ fn queue_mut<'a>(region: &'a mut Region, input: &Value) -> Result<&'a mut Queue,
         .ok_or_else(no_queue)
 }
 
+fn message_size(body: &str, attrs: Option<&Map<String, Value>>) -> usize {
+    let attr_bytes: usize = attrs
+        .into_iter()
+        .flatten()
+        .map(|(name, a)| {
+            let dt = a.str_field("DataType").unwrap_or("String").len();
+            let val = if let Some(s) = a.get("StringValue").and_then(Value::as_str) {
+                s.len()
+            } else if let Some(b) = a.get("BinaryValue").and_then(Value::as_str) {
+                STANDARD.decode(b).map_or(0, |d| d.len())
+            } else {
+                0
+            };
+            name.len().saturating_add(dt).saturating_add(val)
+        })
+        .sum();
+    body.len().saturating_add(attr_bytes)
+}
+
 fn send_one(ctx: &mut Ctx<'_>, queue: &mut Queue, entry: &Value) -> Result<Value, AwsError> {
     let body = entry
         .str_field("MessageBody")
@@ -275,10 +294,28 @@ fn send_one(ctx: &mut Ctx<'_>, queue: &mut Queue, entry: &Value) -> Result<Value
         .obj_field("MessageAttributes")
         .filter(|m| !m.is_empty())
         .cloned();
+    let max_size =
+        usize::try_from(queue.int_attr("MaximumMessageSize", 262_144).max(1)).unwrap_or(262_144);
+    if message_size(&body, attributes.as_ref()) > max_size {
+        return Err(err(
+            "InvalidParameterValue",
+            format!(
+                "One or more parameters are invalid. Reason: Message must be shorter than {max_size} bytes."
+            ),
+        ));
+    }
     let now = ctx.now_ms();
     let fifo = queue.is_fifo();
     let (mut group_id, mut dedup_id) = (None, None);
     if fifo {
+        if let Some(d) = entry.i64_field("DelaySeconds") {
+            return Err(err(
+                "InvalidParameterValue",
+                format!(
+                    "Value {d} for parameter DelaySeconds is invalid. Reason: The request include parameter that is not valid for this queue type."
+                ),
+            ));
+        }
         group_id = Some(
             entry
                 .str_field("MessageGroupId")
@@ -312,11 +349,20 @@ fn send_one(ctx: &mut Ctx<'_>, queue: &mut Queue, entry: &Value) -> Result<Value
         }
     }
     let delay = if fifo {
-        0
+        queue.int_attr("DelaySeconds", 0).clamp(0, 900)
     } else {
-        entry
-            .i64_field("DelaySeconds")
-            .unwrap_or_else(|| queue.int_attr("DelaySeconds", 0))
+        match entry.i64_field("DelaySeconds") {
+            Some(d) if !(0..=900).contains(&d) => {
+                return Err(err(
+                    "InvalidParameterValue",
+                    format!(
+                        "Value {d} for parameter DelaySeconds is invalid. Reason: DelaySeconds must be >= 0 and <= 900."
+                    ),
+                ));
+            }
+            Some(d) => d,
+            None => queue.int_attr("DelaySeconds", 0).clamp(0, 900),
+        }
     };
     let sequence_number = fifo.then(|| {
         queue.sequence += 1;
@@ -324,7 +370,7 @@ fn send_one(ctx: &mut Ctx<'_>, queue: &mut Queue, entry: &Value) -> Result<Value
     });
     let message = Message {
         id: ctx.uuid(),
-        receipt_handle: ctx.uuid(),
+        receipt_handle: String::new(),
         md5_of_body: md5_hex(body.as_bytes()),
         md5_of_attributes: attributes.as_ref().and_then(md5_of_attributes),
         body,
@@ -432,11 +478,11 @@ fn receive(
         .unwrap_or_else(|| queue.int_attr("VisibilityTimeout", 30));
     let redrive = queue.redrive();
     let fifo = queue.is_fifo();
-    let locked: std::collections::HashSet<String> = if fifo {
+    let mut locked: std::collections::HashSet<String> = if fifo {
         queue
             .messages
             .iter()
-            .filter(|m| m.invisible_until > now)
+            .filter(|m| m.receive_count > 0 && m.invisible_until > now)
             .filter_map(|m| m.group_id.clone())
             .collect()
     } else {
@@ -448,6 +494,9 @@ fn receive(
     let mut dead = Vec::new();
     for mut m in std::mem::take(&mut queue.messages) {
         if m.invisible_until > now {
+            if fifo && let Some(g) = &m.group_id {
+                locked.insert(g.clone());
+            }
             remaining.push(m);
             continue;
         }
@@ -473,7 +522,7 @@ fn receive(
     queue.messages = remaining;
     region.queues.insert(name.to_string(), queue);
     for (dlq, mut m) in dead {
-        m.receipt_handle = ctx.uuid();
+        m.receipt_handle = String::new();
         m.invisible_until = 0.0;
         m.receive_count = 0;
         m.first_received_at = None;
@@ -505,9 +554,9 @@ fn receive(
     Ok(json!({ "Messages": messages }))
 }
 
-fn requeue(ctx: &mut Ctx<'_>, m: &Message) -> Message {
+fn requeue(m: &Message) -> Message {
     Message {
-        receipt_handle: ctx.uuid(),
+        receipt_handle: String::new(),
         invisible_until: 0.0,
         receive_count: 0,
         first_received_at: None,
@@ -625,6 +674,25 @@ impl Service for Sqs {
             "SendMessageBatch" => {
                 let entries = batch_entries(&input)?.to_vec();
                 let mut queue = queue_mut(self.region(ctx), &input)?.clone();
+                let max_batch =
+                    usize::try_from(queue.int_attr("MaximumMessageSize", 262_144).max(1))
+                        .unwrap_or(262_144)
+                        .max(262_144);
+                let batch_bytes: usize = entries
+                    .iter()
+                    .map(|e| {
+                        message_size(
+                            e.str_field("MessageBody").unwrap_or_default(),
+                            e.obj_field("MessageAttributes"),
+                        )
+                    })
+                    .fold(0usize, usize::saturating_add);
+                if batch_bytes > max_batch {
+                    return Err(err(
+                        "BatchRequestTooLong",
+                        format!("Batch requests cannot be longer than {max_batch} bytes."),
+                    ));
+                }
                 let (mut ok, mut failed) = (Vec::new(), Vec::new());
                 for (i, e) in entries.iter().enumerate() {
                     match send_one(ctx, &mut queue, e) {
@@ -650,10 +718,13 @@ impl Service for Sqs {
             "DeleteMessage" => {
                 let handle = input.require_str("ReceiptHandle")?;
                 let queue = queue_mut(self.region(ctx), &input)?;
+                if handle.is_empty() {
+                    return Err(invalid_receipt(handle));
+                }
                 let i = queue
                     .messages
                     .iter()
-                    .position(|m| m.receipt_handle == handle)
+                    .position(|m| !m.receipt_handle.is_empty() && m.receipt_handle == handle)
                     .ok_or_else(|| invalid_receipt(handle))?;
                 queue.messages.remove(i);
                 json!({})
@@ -664,11 +735,14 @@ impl Service for Sqs {
                 let (mut ok, mut failed) = (Vec::new(), Vec::new());
                 for (i, e) in entries.iter().enumerate() {
                     let handle = e.str_field("ReceiptHandle").unwrap_or_default();
-                    match queue
-                        .messages
-                        .iter()
-                        .position(|m| m.receipt_handle == handle)
-                    {
+                    let found = (!handle.is_empty())
+                        .then(|| {
+                            queue.messages.iter().position(|m| {
+                                !m.receipt_handle.is_empty() && m.receipt_handle == handle
+                            })
+                        })
+                        .flatten();
+                    match found {
                         Some(p) => {
                             queue.messages.remove(p);
                             ok.push(json!({ "Id": entry_id(e, i) }));
@@ -685,12 +759,29 @@ impl Service for Sqs {
             "ChangeMessageVisibility" => {
                 let handle = input.require_str("ReceiptHandle")?.to_string();
                 let timeout = input.i64_field("VisibilityTimeout").unwrap_or(30);
+                if !(0..=43_200).contains(&timeout) {
+                    return Err(err(
+                        "InvalidParameterValue",
+                        format!(
+                            "Value {timeout} for parameter VisibilityTimeout is invalid. Reason: VisibilityTimeout must be an integer between 0 and 43200."
+                        ),
+                    ));
+                }
                 let queue = queue_mut(self.region(ctx), &input)?;
+                if handle.is_empty() {
+                    return Err(invalid_receipt(&handle));
+                }
                 let m = queue
                     .messages
                     .iter_mut()
-                    .find(|m| m.receipt_handle == handle)
+                    .find(|m| !m.receipt_handle.is_empty() && m.receipt_handle == handle)
                     .ok_or_else(|| invalid_receipt(&handle))?;
+                if m.receive_count == 0 || m.invisible_until <= now {
+                    return Err(err(
+                        "MessageNotInflight",
+                        "The specified message isn't in flight.",
+                    ));
+                }
                 m.invisible_until = now + timeout as f64 * 1000.0;
                 json!({})
             }
@@ -699,19 +790,40 @@ impl Service for Sqs {
                 let queue = queue_mut(self.region(ctx), &input)?;
                 let (mut ok, mut failed) = (Vec::new(), Vec::new());
                 for (i, e) in entries.iter().enumerate() {
+                    let id = entry_id(e, i);
+                    let timeout = e.i64_field("VisibilityTimeout").unwrap_or(30);
+                    if !(0..=43_200).contains(&timeout) {
+                        failed.push(batch_failure(
+                            id,
+                            "InvalidParameterValue",
+                            &format!(
+                                "Value {timeout} for parameter VisibilityTimeout is invalid. Reason: VisibilityTimeout must be an integer between 0 and 43200."
+                            ),
+                        ));
+                        continue;
+                    }
                     let handle = e.str_field("ReceiptHandle").unwrap_or_default();
-                    match queue
-                        .messages
-                        .iter_mut()
-                        .find(|m| m.receipt_handle == handle)
-                    {
+                    let found = (!handle.is_empty())
+                        .then(|| {
+                            queue.messages.iter_mut().find(|m| {
+                                !m.receipt_handle.is_empty() && m.receipt_handle == handle
+                            })
+                        })
+                        .flatten();
+                    match found {
+                        Some(m) if m.receive_count == 0 || m.invisible_until <= now => {
+                            failed.push(batch_failure(
+                                id,
+                                "MessageNotInflight",
+                                "The specified message isn't in flight.",
+                            ));
+                        }
                         Some(m) => {
-                            m.invisible_until = now
-                                + e.i64_field("VisibilityTimeout").unwrap_or(30) as f64 * 1000.0;
-                            ok.push(json!({ "Id": entry_id(e, i) }));
+                            m.invisible_until = now + timeout as f64 * 1000.0;
+                            ok.push(json!({ "Id": id }));
                         }
                         None => failed.push(batch_failure(
-                            entry_id(e, i),
+                            id,
                             "ReceiptHandleIsInvalid",
                             "The specified receipt handle is not valid.",
                         )),
@@ -869,8 +981,7 @@ impl Service for Sqs {
                             &mut region.queues.get_mut(&source).expect("source").messages,
                         );
                         moved = messages.len();
-                        let requeued: Vec<Message> =
-                            messages.iter().map(|m| requeue(ctx, m)).collect();
+                        let requeued: Vec<Message> = messages.iter().map(requeue).collect();
                         region
                             .queues
                             .get_mut(&dest)
@@ -953,5 +1064,168 @@ impl Service for Sqs {
                 ));
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::env::FixedEnv;
+
+    fn run(sqs: &mut Sqs, env: &mut FixedEnv, op: &str, input: Value) -> OpResult {
+        let mut ctx = Ctx::new("000000000000", "us-east-1", "http://wasmo.local", env);
+        sqs.call(&mut ctx, op, input)
+    }
+
+    #[test]
+    fn visibility_bounds_inflight_fifo_delay_and_max_message_size() {
+        let mut sqs = Sqs::default();
+        let mut env = FixedEnv {
+            now_ms: 1_700_000_000_000.0,
+            seed: 9,
+        };
+        let std_url = run(
+            &mut sqs,
+            &mut env,
+            "CreateQueue",
+            json!({
+                "QueueName": "std",
+                "Attributes": { "MaximumMessageSize": "1024" }
+            }),
+        )
+        .unwrap()["QueueUrl"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let too_big = run(
+            &mut sqs,
+            &mut env,
+            "SendMessage",
+            json!({ "QueueUrl": std_url, "MessageBody": "x".repeat(1025) }),
+        )
+        .unwrap_err();
+        assert_eq!(too_big.code, "InvalidParameterValue");
+
+        run(
+            &mut sqs,
+            &mut env,
+            "SendMessage",
+            json!({ "QueueUrl": std_url, "MessageBody": "ok" }),
+        )
+        .unwrap();
+        assert_eq!(
+            run(
+                &mut sqs,
+                &mut env,
+                "DeleteMessage",
+                json!({ "QueueUrl": std_url, "ReceiptHandle": "bogus" }),
+            )
+            .unwrap_err()
+            .code,
+            "ReceiptHandleIsInvalid"
+        );
+
+        let recv = run(
+            &mut sqs,
+            &mut env,
+            "ReceiveMessage",
+            json!({ "QueueUrl": std_url }),
+        )
+        .unwrap();
+        let handle = recv["Messages"][0]["ReceiptHandle"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        assert_eq!(
+            run(
+                &mut sqs,
+                &mut env,
+                "ChangeMessageVisibility",
+                json!({ "QueueUrl": std_url, "ReceiptHandle": handle, "VisibilityTimeout": 50_000 }),
+            )
+            .unwrap_err()
+            .code,
+            "InvalidParameterValue"
+        );
+
+        env.now_ms += 31_000.0;
+        assert_eq!(
+            run(
+                &mut sqs,
+                &mut env,
+                "ChangeMessageVisibility",
+                json!({ "QueueUrl": std_url, "ReceiptHandle": handle, "VisibilityTimeout": 10 }),
+            )
+            .unwrap_err()
+            .code,
+            "MessageNotInflight"
+        );
+
+        let fifo_url = run(
+            &mut sqs,
+            &mut env,
+            "CreateQueue",
+            json!({
+                "QueueName": "delayed.fifo",
+                "Attributes": {
+                    "FifoQueue": "true",
+                    "ContentBasedDeduplication": "true",
+                    "DelaySeconds": "5"
+                }
+            }),
+        )
+        .unwrap()["QueueUrl"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        assert_eq!(
+            run(
+                &mut sqs,
+                &mut env,
+                "SendMessage",
+                json!({
+                    "QueueUrl": fifo_url,
+                    "MessageBody": "bad",
+                    "MessageGroupId": "g1",
+                    "DelaySeconds": 1
+                }),
+            )
+            .unwrap_err()
+            .code,
+            "InvalidParameterValue"
+        );
+
+        run(
+            &mut sqs,
+            &mut env,
+            "SendMessage",
+            json!({
+                "QueueUrl": fifo_url,
+                "MessageBody": "m1",
+                "MessageGroupId": "g1"
+            }),
+        )
+        .unwrap();
+        let early = run(
+            &mut sqs,
+            &mut env,
+            "ReceiveMessage",
+            json!({ "QueueUrl": fifo_url }),
+        )
+        .unwrap();
+        assert_eq!(early["Messages"].as_array().unwrap().len(), 0);
+
+        env.now_ms += 5_001.0;
+        let ready = run(
+            &mut sqs,
+            &mut env,
+            "ReceiveMessage",
+            json!({ "QueueUrl": fifo_url }),
+        )
+        .unwrap();
+        assert_eq!(ready["Messages"].as_array().unwrap().len(), 1);
     }
 }

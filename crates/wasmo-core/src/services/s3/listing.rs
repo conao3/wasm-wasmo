@@ -166,12 +166,7 @@ fn list_versions(buckets: &Buckets, ctx: &Ctx<'_>, input: &Value) -> OpResult {
             .skip(skip.unwrap_or(versions.len()))
             .map(move |(i, o)| (k.as_str(), (k.as_str(), i == 0, o)))
     });
-    let after = if version_marker.is_some() {
-        ""
-    } else {
-        key_marker
-    };
-    let p = page(items, prefix, delimiter, after, max);
+    let p = page(items, prefix, delimiter, key_marker, max);
     let owner = owner(ctx);
     let mut versions = Vec::new();
     let mut markers = Vec::new();
@@ -258,8 +253,7 @@ fn list_uploads(buckets: &Buckets, ctx: &Ctx<'_>, input: &Value) -> OpResult {
             false
         })
         .map(|(id, u)| (u.key.as_str(), (id, u)));
-    let after = if id_marker.is_some() { "" } else { key_marker };
-    let p = page(items, prefix, delimiter, after, max);
+    let p = page(items, prefix, delimiter, key_marker, max);
     let owner = owner(ctx);
     let mut out = Map::new();
     out.insert("Bucket".into(), json!(input.str_field("Bucket")));

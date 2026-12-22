@@ -727,3 +727,126 @@ fn redriving_failed_jsonata_execution_returns_not_redrivable() {
     assert_eq!(status, 400, "{err}");
     assert_eq!(err["__type"], "ExecutionNotRedrivable");
 }
+
+#[test]
+fn intrinsic_bounds_retry_clamping_and_test_state_cleanup() {
+    let mut m = Mock::new();
+    m.function("always-fail");
+    m.register("always-fail", |_| {
+        Err(("Boom".into(), "transient failure".into()))
+    });
+
+    let overflow_add = m.sfn(
+        "TestState",
+        json!({
+            "definition": json!({
+                "Type": "Pass",
+                "Parameters": { "sum.$": format!("States.MathAdd({}, 1)", i64::MAX) },
+                "End": true
+            }).to_string(),
+            "input": "{}"
+        }),
+    );
+    assert_eq!(overflow_add["status"], "FAILED");
+    assert_eq!(overflow_add["error"], "States.IntrinsicFailure");
+
+    let edge_intrinsics = m.sfn(
+        "TestState",
+        json!({
+            "definition": json!({
+                "Type": "Pass",
+                "Parameters": {
+                    "rnd.$": format!("States.MathRandom({}, {})", i64::MIN, i64::MAX),
+                    "rng.$": format!("States.ArrayRange({}, {}, 1)", i64::MAX, i64::MAX),
+                    "neg_rng.$": format!("States.ArrayRange({}, {}, -1)", i64::MIN, i64::MIN)
+                },
+                "End": true
+            }).to_string(),
+            "input": "{}"
+        }),
+    );
+    assert_eq!(edge_intrinsics["status"], "SUCCEEDED", "{edge_intrinsics}");
+    let out: Value = serde_json::from_str(edge_intrinsics["output"].as_str().unwrap()).unwrap();
+    assert!(out["rnd"].as_i64().is_some());
+    assert_eq!(out["rng"], json!([i64::MAX]));
+    assert_eq!(out["neg_rng"], json!([i64::MIN]));
+
+    for bad_retry in [
+        json!([{ "ErrorEquals": ["States.ALL"], "IntervalSeconds": 0 }]),
+        json!([{ "ErrorEquals": ["States.ALL"], "BackoffRate": 0.5 }]),
+    ] {
+        let (status, err) = m.json(
+            "states",
+            "AWSStepFunctions.CreateStateMachine",
+            json!({
+                "name": "bad-retry",
+                "roleArn": ROLE,
+                "definition": json!({
+                    "StartAt": "Work",
+                    "States": {
+                        "Work": {
+                            "Type": "Task",
+                            "Resource": "arn:aws:lambda:us-east-1:000000000000:function:always-fail",
+                            "Retry": bad_retry,
+                            "End": true
+                        }
+                    }
+                }).to_string()
+            }),
+        );
+        assert_eq!(status, 400, "{err}");
+    }
+
+    let sm = m.sfn(
+        "CreateStateMachine",
+        json!({
+            "name": "extreme-backoff",
+            "roleArn": ROLE,
+            "definition": json!({
+                "StartAt": "Work",
+                "States": {
+                    "Work": {
+                        "Type": "Task",
+                        "Resource": "arn:aws:lambda:us-east-1:000000000000:function:always-fail",
+                        "Retry": [{
+                            "ErrorEquals": ["Boom"],
+                            "IntervalSeconds": 1,
+                            "BackoffRate": 1e308,
+                            "MaxAttempts": 5
+                        }],
+                        "End": true
+                    }
+                }
+            }).to_string()
+        }),
+    );
+    let sm_arn = sm["stateMachineArn"].as_str().unwrap();
+    let ex = m.sfn(
+        "StartExecution",
+        json!({ "stateMachineArn": sm_arn, "input": "{}" }),
+    );
+    let ex_arn = ex["executionArn"].as_str().unwrap();
+    let hist = m.sfn("GetExecutionHistory", json!({ "executionArn": ex_arn }));
+    let mut prev = f64::NEG_INFINITY;
+    for ev in hist["events"].as_array().unwrap() {
+        let ts = ev["timestamp"].as_f64().unwrap();
+        assert!(ts.is_finite(), "non-finite timestamp in {ev}");
+        assert!(ts >= prev, "timestamp regressed: {ts} < {prev}");
+        prev = ts;
+    }
+
+    let async_test = m.sfn(
+        "TestState",
+        json!({
+            "definition": json!({
+                "Type": "Task",
+                "Resource": "arn:aws:lambda:us-east-1:000000000000:function:always-fail",
+                "End": true
+            }).to_string(),
+            "input": "{}"
+        }),
+    );
+    assert_eq!(async_test["status"], "FAILED");
+    let listed = m.sfn("ListExecutions", json!({ "stateMachineArn": sm_arn }));
+    assert_eq!(listed["executions"].as_array().unwrap().len(), 1);
+}

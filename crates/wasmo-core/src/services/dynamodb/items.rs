@@ -750,16 +750,30 @@ pub fn batch_get(region: &mut Region, input: &Value) -> OpResult {
 
 pub fn batch_write(region: &mut Region, input: &Value) -> OpResult {
     let req = request_items(input)?;
-    let total: usize = req.values().map(|v| v.as_array().map_or(0, Vec::len)).sum();
+    let mut total: usize = 0;
+    for requests in req.values() {
+        let Some(arr) = requests.as_array().filter(|a| !a.is_empty()) else {
+            return Err(validation(
+                "1 validation error detected: Value '[]' at 'requestItems' failed to satisfy constraint: Member must have length greater than or equal to 1",
+            ));
+        };
+        total = total.saturating_add(arr.len());
+    }
+    if total == 0 {
+        return Err(validation(
+            "1 validation error detected: Value '[]' at 'requestItems' failed to satisfy constraint: Member must have length greater than or equal to 1",
+        ));
+    }
     if total > 25 {
         return Err(validation(
             "Too many items requested for the BatchWriteItem call",
         ));
     }
     let mut plan: Vec<(String, Pk, Option<Item>)> = Vec::new();
+    let mut seen: BTreeSet<(String, Pk)> = BTreeSet::new();
     for (name, requests) in req {
         let t = region.table(name)?;
-        let mut seen = BTreeSet::new();
+        let canonical = table_name(name).to_string();
         for r in requests.as_array().map(Vec::as_slice).unwrap_or_default() {
             let (pk, item) = match (r.get("PutRequest"), r.get("DeleteRequest")) {
                 (Some(p), None) => {
@@ -776,10 +790,10 @@ pub fn batch_write(region: &mut Region, input: &Value) -> OpResult {
                     ));
                 }
             };
-            if !seen.insert(pk.clone()) {
+            if !seen.insert((canonical.clone(), pk.clone())) {
                 return Err(duplicates());
             }
-            plan.push((table_name(name).to_string(), pk, item));
+            plan.push((canonical.clone(), pk, item));
         }
     }
     for (name, pk, item) in plan {
@@ -842,16 +856,61 @@ fn reason(code: &str, message: Option<&str>, item: Option<&Item>) -> Value {
     r
 }
 
+fn canonical_hash(h: &mut sha2::Sha256, v: &Value) {
+    use sha2::Digest;
+    match v {
+        Value::Null => h.update([0]),
+        Value::Bool(b) => h.update([1, u8::from(*b)]),
+        Value::Number(n) => {
+            h.update([2]);
+            let s = n.to_string();
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        Value::String(s) => {
+            h.update([3]);
+            h.update((s.len() as u64).to_le_bytes());
+            h.update(s.as_bytes());
+        }
+        Value::Array(a) => {
+            h.update([4]);
+            h.update((a.len() as u64).to_le_bytes());
+            for item in a {
+                canonical_hash(h, item);
+            }
+        }
+        Value::Object(m) => {
+            h.update([5]);
+            h.update((m.len() as u64).to_le_bytes());
+            let mut entries: Vec<_> = m.iter().collect();
+            entries.sort_by_key(|(a, _)| *a);
+            for (k, val) in entries {
+                h.update((k.len() as u64).to_le_bytes());
+                h.update(k.as_bytes());
+                canonical_hash(h, val);
+            }
+        }
+    }
+}
+
+fn transact_fingerprint(entries: &[Value]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update((entries.len() as u64).to_le_bytes());
+    for entry in entries {
+        canonical_hash(&mut h, entry);
+    }
+    h.finalize().into()
+}
+
 pub fn transact_write(region: &mut Region, ctx: &mut Ctx<'_>, input: &Value) -> OpResult {
     let now = ctx.now_ms();
     region
         .tx_tokens
         .retain(|_, (_, at)| now - *at < TOKEN_WINDOW_MS);
+    let entries = transact_items(input)?;
     let token = input.str_field("ClientRequestToken").map(str::to_string);
-    let mut fingerprint = input.clone();
-    if let Some(o) = fingerprint.as_object_mut() {
-        o.remove("ClientRequestToken");
-    }
+    let fingerprint = transact_fingerprint(entries);
     if let Some(tok) = &token
         && let Some((seen, _)) = region.tx_tokens.get(tok)
     {
@@ -863,7 +922,6 @@ pub fn transact_write(region: &mut Region, ctx: &mut Ctx<'_>, input: &Value) -> 
             "Specified idempotency token was used with different request parameters within the 10-minute window",
         ));
     }
-    let entries = transact_items(input)?;
     let mut targets = BTreeSet::new();
     let mut plan: Vec<(String, Pk, Option<Option<Item>>)> = Vec::new();
     let mut reasons = Vec::new();

@@ -319,3 +319,137 @@ fn fanout_delivers_beyond_hop_limit_while_cyclic_forwarding_terminates() {
     );
     assert_eq!(out["FailedEntryCount"], 0);
 }
+
+#[test]
+fn multipart_part_numbers_empty_part_get_and_version_common_prefixes() {
+    let mut emu = emulator();
+    assert_eq!(
+        send(&mut emu, "PUT", "http://wasmo.local/parts", &[], b"").status,
+        200
+    );
+    let init = send(
+        &mut emu,
+        "POST",
+        "http://wasmo.local/parts/multi?uploads",
+        &[],
+        b"",
+    );
+    assert_eq!(init.status, 200);
+    let uid = common::xml_text(&text(&init), "UploadId");
+
+    let big = vec![b'a'; 5 * 1024 * 1024];
+    let p1 = send(
+        &mut emu,
+        "PUT",
+        &format!("http://wasmo.local/parts/multi?partNumber=1&uploadId={uid}"),
+        &[],
+        &big,
+    );
+    assert_eq!(p1.status, 200);
+    let e1 = header(&p1, "etag").unwrap().to_string();
+
+    let p2 = send(
+        &mut emu,
+        "PUT",
+        &format!("http://wasmo.local/parts/multi?partNumber=2&uploadId={uid}"),
+        &[],
+        b"",
+    );
+    assert_eq!(p2.status, 200);
+    let e2 = header(&p2, "etag").unwrap().to_string();
+
+    let trunc = send(
+        &mut emu,
+        "POST",
+        &format!("http://wasmo.local/parts/multi?uploadId={uid}"),
+        &[],
+        format!(
+            "<CompleteMultipartUpload><Part><PartNumber>4294967297</PartNumber><ETag>{e1}</ETag></Part></CompleteMultipartUpload>"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(trunc.status, 400, "{}", text(&trunc));
+    assert!(text(&trunc).contains("<Code>InvalidArgument</Code>"));
+
+    let comp = send(
+        &mut emu,
+        "POST",
+        &format!("http://wasmo.local/parts/multi?uploadId={uid}"),
+        &[],
+        format!(
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{e1}</ETag></Part><Part><PartNumber>2</PartNumber><ETag>{e2}</ETag></Part></CompleteMultipartUpload>"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(comp.status, 200, "{}", text(&comp));
+
+    let bad_part = send(
+        &mut emu,
+        "GET",
+        "http://wasmo.local/parts/multi?partNumber=0",
+        &[],
+        b"",
+    );
+    assert_eq!(bad_part.status, 400);
+    assert!(text(&bad_part).contains("<Code>InvalidArgument</Code>"));
+
+    let empty_part = send(
+        &mut emu,
+        "GET",
+        "http://wasmo.local/parts/multi?partNumber=2",
+        &[],
+        b"",
+    );
+    assert_eq!(empty_part.status, 200);
+    assert!(empty_part.body.is_empty());
+    assert_eq!(header(&empty_part, "content-length"), Some("0"));
+    assert_eq!(header(&empty_part, "x-amz-mp-parts-count"), Some("2"));
+
+    assert_eq!(
+        send(
+            &mut emu,
+            "PUT",
+            "http://wasmo.local/parts?versioning",
+            &[],
+            b"<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+        )
+        .status,
+        200
+    );
+    send(
+        &mut emu,
+        "PUT",
+        "http://wasmo.local/parts/dir/a.txt",
+        &[],
+        b"1",
+    );
+    let v_latest = send(
+        &mut emu,
+        "PUT",
+        "http://wasmo.local/parts/top.txt",
+        &[],
+        b"2",
+    );
+    let vid = header(&v_latest, "x-amz-version-id").unwrap().to_string();
+    send(
+        &mut emu,
+        "PUT",
+        "http://wasmo.local/parts/z/b.txt",
+        &[],
+        b"3",
+    );
+
+    let page2 = send(
+        &mut emu,
+        "GET",
+        &format!(
+            "http://wasmo.local/parts?versions&delimiter=/&key-marker=top.txt&version-id-marker={vid}"
+        ),
+        &[],
+        b"",
+    );
+    assert_eq!(page2.status, 200);
+    let xml = text(&page2);
+    assert!(!xml.contains("<Prefix>dir/</Prefix>"), "{xml}");
+    assert!(xml.contains("<Prefix>z/</Prefix>"), "{xml}");
+}

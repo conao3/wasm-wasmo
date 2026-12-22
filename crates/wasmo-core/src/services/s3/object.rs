@@ -291,9 +291,22 @@ fn get_object(bucket: &Bucket, input: &Value, head: bool) -> OpResult {
     let obj = read_target(bucket, key, input, head)?;
     check_conditions(input, obj, "")?;
     let mut out = describe(obj, input);
+    enum Slice {
+        Whole,
+        EmptyPart,
+        Range(usize, usize),
+    }
+
     let size = obj.body.len();
-    let mut range = None;
+    let mut slice = Slice::Whole;
     if let Some(n) = input.i64_field("PartNumber") {
+        if !(1..=10_000).contains(&n) {
+            return Err(super::invalid_argument(
+                "Part number must be an integer between 1 and 10000, inclusive",
+                "partNumber",
+                &n.to_string(),
+            ));
+        }
         let invalid = || {
             err(
                 416,
@@ -306,15 +319,17 @@ fn get_object(bucket: &Bucket, input: &Value, head: bool) -> OpResult {
         } else {
             obj.parts.iter().map(|p| p.size).collect()
         };
-        let index = usize::try_from(n - 1).map_err(|_| invalid())?;
+        let index = (n - 1) as usize;
         let len = *parts.get(index).ok_or_else(invalid)?;
         let start: usize = parts[..index].iter().sum();
         out.insert("PartsCount".into(), json!(parts.len()));
-        if len > 0 {
-            range = Some((start, start + len - 1));
-        }
-    } else if let Some(h) = input.str_field("Range") {
-        range = parse_range(h, size).map_err(|()| {
+        slice = if len > 0 {
+            Slice::Range(start, start + len - 1)
+        } else {
+            Slice::EmptyPart
+        };
+    } else if let Some(h) = input.str_field("Range")
+        && let Some((s, e)) = parse_range(h, size).map_err(|()| {
             with(
                 with(
                     err(
@@ -328,11 +343,13 @@ fn get_object(bucket: &Bucket, input: &Value, head: bool) -> OpResult {
                 "ActualObjectSize",
                 size.to_string(),
             )
-        })?;
+        })?
+    {
+        slice = Slice::Range(s, e);
     }
     let checksum_mode = input.str_field("ChecksumMode") == Some("ENABLED");
-    match range {
-        Some((s, e)) => {
+    match slice {
+        Slice::Range(s, e) => {
             out.insert("ContentLength".into(), json!(e + 1 - s));
             out.insert(
                 "ContentRange".into(),
@@ -342,7 +359,13 @@ fn get_object(bucket: &Bucket, input: &Value, head: bool) -> OpResult {
                 out.insert("Body".into(), json!(STANDARD.encode(&obj.body[s..=e])));
             }
         }
-        None => {
+        Slice::EmptyPart => {
+            out.insert("ContentLength".into(), json!(0));
+            if !head {
+                out.insert("Body".into(), json!(""));
+            }
+        }
+        Slice::Whole => {
             if checksum_mode {
                 checksum_fields(&mut out, obj.checksum.as_ref());
             }

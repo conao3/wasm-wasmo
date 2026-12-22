@@ -67,6 +67,28 @@ fn coerce(existing: Option<&Value>, raw: Option<&Value>) -> Value {
     }
 }
 
+fn split_patch_path(path: &str) -> Vec<String> {
+    path.trim_start_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(unescape)
+        .collect()
+}
+
+fn take_from(obj: &mut Obj, from: &str, remove: bool) -> Option<Value> {
+    let segs = split_patch_path(from);
+    let (last, parents) = segs.split_last()?;
+    let mut cur = &mut *obj;
+    for p in parents {
+        cur = cur.get_mut(p)?.as_object_mut()?;
+    }
+    if remove {
+        cur.remove(last)
+    } else {
+        cur.get(last).cloned()
+    }
+}
+
 /// Applies API Gateway `patchOperations` (`op`, `path`, `value`, `from`) to a
 /// stored object. Paths address nested members (`/variables/name`); a value
 /// for a boolean or numeric member is converted from its string form.
@@ -74,14 +96,15 @@ pub fn patch(obj: &mut Obj, input: &Value) -> Result<(), AwsError> {
     for op in input.array_field("patchOperations") {
         let kind = op.str_field("op").unwrap_or("replace");
         let path = op.str_field("path").unwrap_or_default();
-        let segs: Vec<String> = path
-            .trim_start_matches('/')
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .map(unescape)
-            .collect();
+        let segs = split_patch_path(path);
         let Some((last, parents)) = segs.split_last() else {
             return Err(bad_request(format!("Invalid patch path {path}")));
+        };
+        let source_val = if matches!(kind, "copy" | "move") {
+            let from = op.str_field("from").unwrap_or_default();
+            take_from(obj, from, kind == "move")
+        } else {
+            None
         };
         let mut target = &mut *obj;
         for p in parents {
@@ -115,20 +138,9 @@ pub fn patch(obj: &mut Obj, input: &Value) -> Result<(), AwsError> {
                 target.insert(last.clone(), value);
             }
             "copy" | "move" => {
-                let from = op
-                    .str_field("from")
-                    .unwrap_or_default()
-                    .trim_start_matches('/')
-                    .to_string();
-                let v = if kind == "move" {
-                    obj.remove(&from)
-                } else {
-                    obj.get(&from).cloned()
-                };
-                if let Some(v) = v {
-                    obj.insert(last.clone(), v);
+                if let Some(v) = source_val {
+                    target.insert(last.clone(), v);
                 }
-                return Ok(());
             }
             other => {
                 return Err(bad_request(format!(
@@ -160,4 +172,34 @@ pub fn page(items: Vec<Value>, input: &Value, key: &str, token: &str) -> Value {
         out[token] = json!(end.to_string());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_and_move_patches_resolve_nested_paths_and_continue() {
+        let mut obj: Obj = serde_json::from_value(json!({
+            "description": "v1",
+            "variables": { "src": "alpha", "drop": "beta" }
+        }))
+        .unwrap();
+        patch(
+            &mut obj,
+            &json!({
+                "patchOperations": [
+                    { "op": "copy", "from": "/variables/src", "path": "/variables/copied" },
+                    { "op": "move", "from": "/variables/drop", "path": "/variables/moved" },
+                    { "op": "replace", "path": "/description", "value": "v2" }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(obj["description"], "v2");
+        assert_eq!(obj["variables"]["src"], "alpha");
+        assert_eq!(obj["variables"]["copied"], "alpha");
+        assert_eq!(obj["variables"]["moved"], "beta");
+        assert!(obj["variables"].get("drop").is_none());
+    }
 }

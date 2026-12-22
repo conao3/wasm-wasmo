@@ -244,7 +244,10 @@ fn run(call: &Arg, scope: &mut Scope<'_, '_>) -> Result<Value, Failure> {
         }
         "States.MathAdd" => {
             arity(name, &args, 2, 2)?;
-            Ok(json!(int(&args[0], name)? + int(&args[1], name)?))
+            let sum = int(&args[0], name)?
+                .checked_add(int(&args[1], name)?)
+                .ok_or_else(|| failure(format!("{name}: integer overflow")))?;
+            Ok(json!(sum))
         }
         "States.MathRandom" => {
             arity(name, &args, 2, 3)?;
@@ -252,8 +255,10 @@ fn run(call: &Arg, scope: &mut Scope<'_, '_>) -> Result<Value, Failure> {
             if hi <= lo {
                 return Err(failure(format!("{name} requires start < end")));
             }
-            let draw = scope.random_u64();
-            Ok(json!(lo + (draw % (hi - lo) as u64) as i64))
+            let span = (i128::from(hi) - i128::from(lo)) as u128;
+            let draw = u128::from(scope.random_u64());
+            let val = (i128::from(lo) + (draw % span) as i128) as i64;
+            Ok(json!(val))
         }
         "States.Base64Encode" => {
             arity(name, &args, 1, 1)?;
@@ -381,7 +386,10 @@ fn arrays(name: &str, args: &[Value]) -> Result<Value, Failure> {
                 if out.len() > 1000 {
                     return Err(failure(format!("{name} produces more than 1000 items")));
                 }
-                i += step;
+                match i.checked_add(step) {
+                    Some(next) => i = next,
+                    None => break,
+                }
             }
             Ok(Value::Array(out))
         }

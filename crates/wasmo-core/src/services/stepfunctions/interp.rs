@@ -914,22 +914,41 @@ impl Execution {
             let attempt = run.retries[i];
             let max = retrier
                 .get("MaxAttempts")
-                .and_then(Value::as_u64)
-                .unwrap_or(3) as u32;
+                .and_then(|v| {
+                    v.as_i64()
+                        .map(|n| u32::try_from(n.max(0)).unwrap_or(u32::MAX))
+                        .or_else(|| v.as_u64().map(|n| u32::try_from(n).unwrap_or(u32::MAX)))
+                })
+                .unwrap_or(3);
             if attempt < max {
+                const MAX_RETRY_DELAY_SECS: f64 = 31_536_000.0;
                 run.retries[i] += 1;
                 run.retrying = true;
                 let interval = retrier
                     .get("IntervalSeconds")
                     .and_then(Value::as_f64)
-                    .unwrap_or(1.0);
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(1.0)
+                    .clamp(0.0, MAX_RETRY_DELAY_SECS);
                 let rate = retrier
                     .get("BackoffRate")
                     .and_then(Value::as_f64)
-                    .unwrap_or(2.0);
-                let mut delay = interval * rate.powi(attempt as i32);
-                if let Some(cap) = retrier.get("MaxDelaySeconds").and_then(Value::as_f64) {
-                    delay = delay.min(cap);
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(2.0)
+                    .max(1.0);
+                let exp = i32::try_from(attempt).unwrap_or(i32::MAX);
+                let raw_delay = interval * rate.powi(exp);
+                let mut delay = if raw_delay.is_finite() {
+                    raw_delay.clamp(0.0, MAX_RETRY_DELAY_SECS)
+                } else {
+                    MAX_RETRY_DELAY_SECS
+                };
+                if let Some(cap) = retrier
+                    .get("MaxDelaySeconds")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                {
+                    delay = delay.min(cap.min(MAX_RETRY_DELAY_SECS));
                 }
                 if retrier.get("JitterStrategy").and_then(Value::as_str) == Some("FULL") {
                     let mut b = [0u8; 4];

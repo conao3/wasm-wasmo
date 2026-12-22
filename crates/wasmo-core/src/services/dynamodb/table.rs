@@ -196,14 +196,23 @@ fn validate_table_name(name: &str) -> Result<(), AwsError> {
     Ok(())
 }
 
-fn stream_label(now_ms: f64) -> String {
-    format_iso8601(now_ms.floor() / 1000.0)
-        .trim_end_matches('Z')
-        .to_string()
+fn stream_label(last_ms: &mut i64, now_ms: f64) -> String {
+    let base_ms = if now_ms.is_finite() {
+        now_ms.round() as i64
+    } else {
+        0
+    };
+    let ms = base_ms.max(last_ms.saturating_add(1));
+    *last_ms = ms;
+    let base = format_iso8601(ms as f64 / 1000.0);
+    let trimmed = base.trim_end_matches('Z');
+    let (head, frac) = trimmed.split_once('.').unwrap_or((trimmed, ""));
+    format!("{head}.{frac:0<3}")
 }
 
 fn parse_stream(
     spec: Option<&Value>,
+    last_ms: &mut i64,
     now_ms: f64,
 ) -> Result<Option<(bool, String, String)>, AwsError> {
     let Some(spec) = spec else {
@@ -215,7 +224,11 @@ fn parse_stream(
     let view = spec.str_field("StreamViewType").ok_or_else(|| {
         validation("StreamSpecification: StreamViewType is required when StreamEnabled is true")
     })?;
-    Ok(Some((true, view.to_string(), stream_label(now_ms))))
+    Ok(Some((
+        true,
+        view.to_string(),
+        stream_label(last_ms, now_ms),
+    )))
 }
 
 pub fn create(region: &mut Region, ctx: &mut Ctx<'_>, input: &Value) -> OpResult {
@@ -315,7 +328,11 @@ pub fn create(region: &mut Region, ctx: &mut Ctx<'_>, input: &Value) -> OpResult
         items: Default::default(),
         tags: tags_of(input),
         ttl: None,
-        stream: parse_stream(input.get("StreamSpecification"), now)?,
+        stream: parse_stream(
+            input.get("StreamSpecification"),
+            &mut region.stream_label_ms,
+            now,
+        )?,
         pitr: false,
         deletion_protection: input
             .get("DeletionProtectionEnabled")
@@ -589,7 +606,9 @@ pub fn update(region: &mut Region, ctx: &mut Ctx<'_>, input: &Value) -> OpResult
                     table_arn(ctx, &next.name)
                 )));
             }
-            (_, true) => next.stream = parse_stream(Some(spec), now)?,
+            (_, true) => {
+                next.stream = parse_stream(Some(spec), &mut region.stream_label_ms, now)?;
+            }
             (Some((true, view, label)), false) => {
                 next.stream = Some((false, view.clone(), label.clone()));
             }
@@ -720,18 +739,20 @@ fn resource_table<'a>(region: &'a mut Region, input: &Value) -> Result<&'a mut T
 pub fn tag(region: &mut Region, input: &Value) -> OpResult {
     let tags = tags_of(input);
     let t = resource_table(region, input)?;
+    let mut merged = t.tags.clone();
     for (k, v) in tags {
-        match t.tags.iter_mut().find(|(e, _)| *e == k) {
+        match merged.iter_mut().find(|(e, _)| *e == k) {
             Some(e) => e.1 = v,
-            None => t.tags.push((k, v)),
+            None => merged.push((k, v)),
         }
     }
-    if t.tags.len() > 50 {
+    if merged.len() > 50 {
         return Err(err(
             "LimitExceededException",
             "The number of tags on the resource exceeds the limit of 50",
         ));
     }
+    t.tags = merged;
     Ok(json!({}))
 }
 

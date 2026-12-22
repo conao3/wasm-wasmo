@@ -418,10 +418,11 @@ fn int(v: &Value) -> Cbor {
         }
     }
     if let Some(f) = v.as_f64().filter(|f| f.is_finite()) {
-        return if f >= 0.0 {
-            Cbor::Unsigned(f as u64)
+        let t = f.trunc();
+        return if t >= 0.0 {
+            Cbor::Unsigned(t as u64)
         } else {
-            Cbor::Negative((-1.0 - f).max(0.0) as u64)
+            Cbor::Negative((-1.0 - t).max(0.0) as u64)
         };
     }
     Cbor::Unsigned(0)
@@ -660,6 +661,8 @@ mod tests {
             int(&serde_json::json!(i64::MIN)),
             Cbor::Negative(i64::MAX as u64)
         );
+        assert_eq!(int(&serde_json::json!(-0.5)), Cbor::Unsigned(0));
+        assert_eq!(int(&serde_json::json!(-1.9)), Cbor::Negative(0));
     }
 
     #[test]

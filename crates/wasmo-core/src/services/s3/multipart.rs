@@ -93,7 +93,7 @@ fn complete(buckets: &mut Buckets, ctx: &mut Ctx<'_>, input: &Value) -> OpResult
     let mut chosen: Vec<&Part> = Vec::with_capacity(requested.len());
     let mut last = 0;
     for (i, p) in requested.iter().enumerate() {
-        let n = p.i64_field("PartNumber").unwrap_or(0) as u32;
+        let n = part_number(p)?;
         if n <= last {
             return Err(err(
                 400,

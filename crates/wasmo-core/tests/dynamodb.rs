@@ -471,3 +471,180 @@ fn rejects_deeply_nested_expressions_and_attributes() {
     );
     assert_eq!(err["__type"], "ValidationException");
 }
+
+#[test]
+fn atomic_tags_stream_reenable_batch_duplicates_and_transact_idempotency() {
+    let mut c = Client::new();
+    for t in ["tbl1", "tbl2"] {
+        c.ok(
+            "CreateTable",
+            json!({
+                "TableName": t,
+                "AttributeDefinitions": [{ "AttributeName": "id", "AttributeType": "S" }],
+                "KeySchema": [{ "AttributeName": "id", "KeyType": "HASH" }],
+                "BillingMode": "PAY_PER_REQUEST",
+                "StreamSpecification": { "StreamEnabled": true, "StreamViewType": "KEYS_ONLY" }
+            }),
+        );
+    }
+    let arn1 = "arn:aws:dynamodb:us-east-1:000000000000:table/tbl1";
+
+    c.ok(
+        "TagResource",
+        json!({ "ResourceArn": arn1, "Tags": [{ "Key": "env", "Value": "dev" }] }),
+    );
+    let too_many: Vec<Value> = (0..50)
+        .map(|i| json!({ "Key": format!("k{i}"), "Value": "v" }))
+        .collect();
+    let tag_err = c.fail(
+        "TagResource",
+        json!({ "ResourceArn": arn1, "Tags": too_many }),
+    );
+    assert_eq!(tag_err["__type"], "LimitExceededException");
+    let listed_tags = c.ok("ListTagsOfResource", json!({ "ResourceArn": arn1 }));
+    assert_eq!(
+        listed_tags["Tags"],
+        json!([{ "Key": "env", "Value": "dev" }])
+    );
+
+    c.ok(
+        "UpdateTable",
+        json!({
+            "TableName": "tbl1",
+            "StreamSpecification": { "StreamEnabled": false }
+        }),
+    );
+    let reenabled = c.ok(
+        "UpdateTable",
+        json!({
+            "TableName": "tbl1",
+            "StreamSpecification": { "StreamEnabled": true, "StreamViewType": "NEW_AND_OLD_IMAGES" }
+        }),
+    );
+    let stream1 = reenabled["TableDescription"]["LatestStreamArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let desc2 = c.ok("DescribeTable", json!({ "TableName": "tbl2" }));
+    let stream2 = desc2["Table"]["LatestStreamArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let empty_err = c.fail("BatchWriteItem", json!({ "RequestItems": { "tbl1": [] } }));
+    assert_eq!(empty_err["__type"], "ValidationException");
+
+    let dup_err = c.fail(
+        "BatchWriteItem",
+        json!({
+            "RequestItems": {
+                "tbl1": [{ "PutRequest": { "Item": { "id": { "S": "dup" } } } }],
+                arn1: [{ "DeleteRequest": { "Key": { "id": { "S": "dup" } } } }]
+            }
+        }),
+    );
+    assert_eq!(dup_err["__type"], "ValidationException");
+
+    let huge_err = c.fail(
+        "BatchWriteItem",
+        json!({
+            "RequestItems": {
+                "tbl1": [{
+                    "PutRequest": {
+                        "Item": {
+                            "id": { "S": "huge" },
+                            "blob": { "S": "x".repeat(410 * 1024) }
+                        }
+                    }
+                }]
+            }
+        }),
+    );
+    assert_eq!(huge_err["__type"], "ValidationException");
+
+    c.ok(
+        "BatchWriteItem",
+        json!({
+            "RequestItems": {
+                "tbl1": [{ "PutRequest": { "Item": { "id": { "S": "b1" }, "v": { "S": "one" } } } }],
+                "tbl2": [{ "PutRequest": { "Item": { "id": { "S": "b2" } } } }]
+            }
+        }),
+    );
+
+    let tx_items = json!([
+        { "Put": { "TableName": "tbl1", "Item": { "id": { "S": "tx1" }, "v": { "S": "two" } } } },
+        { "Put": { "TableName": "tbl2", "Item": { "id": { "S": "tx2" } } } }
+    ]);
+    c.ok(
+        "TransactWriteItems",
+        json!({
+            "ClientRequestToken": "tok-1",
+            "TransactItems": tx_items,
+            "ReturnConsumedCapacity": "NONE"
+        }),
+    );
+    c.ok(
+        "TransactWriteItems",
+        json!({
+            "ClientRequestToken": "tok-1",
+            "TransactItems": tx_items,
+            "ReturnConsumedCapacity": "TOTAL"
+        }),
+    );
+    let mismatch = c.fail(
+        "TransactWriteItems",
+        json!({
+            "ClientRequestToken": "tok-1",
+            "TransactItems": [{ "Put": { "TableName": "tbl1", "Item": { "id": { "S": "other" } } } }]
+        }),
+    );
+    assert_eq!(mismatch["__type"], "IdempotentParameterMismatchException");
+
+    let streams_send = |emu: &mut Emulator<FixedEnv>, op: &str, body: Value| -> Value {
+        let req = Request::from_meta(
+            RequestMeta {
+                method: "POST".into(),
+                url: "http://wasmo.local/".into(),
+                headers: vec![
+                    (
+                        "Authorization".into(),
+                        "AWS4-HMAC-SHA256 Credential=test/20260101/us-east-1/dynamodb/aws4_request, SignedHeaders=host, Signature=x".into(),
+                    ),
+                    ("Content-Type".into(), "application/x-amz-json-1.0".into()),
+                    ("X-Amz-Target".into(), format!("DynamoDBStreams_20120810.{op}")),
+                ],
+            },
+            serde_json::to_vec(&body).unwrap(),
+        );
+        let res = emu.handle(&req);
+        assert_eq!(res.status, 200);
+        serde_json::from_slice(&res.body).unwrap()
+    };
+
+    for s_arn in [&stream1, &stream2] {
+        let ds = streams_send(&mut c.emu, "DescribeStream", json!({ "StreamArn": s_arn }));
+        assert_eq!(ds["StreamDescription"]["StreamStatus"], "ENABLED");
+        let shard = ds["StreamDescription"]["Shards"][0]["ShardId"]
+            .as_str()
+            .unwrap();
+        let it = streams_send(
+            &mut c.emu,
+            "GetShardIterator",
+            json!({
+                "StreamArn": s_arn,
+                "ShardId": shard,
+                "ShardIteratorType": "TRIM_HORIZON"
+            }),
+        )["ShardIterator"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let recs = streams_send(&mut c.emu, "GetRecords", json!({ "ShardIterator": it }));
+        assert_eq!(
+            recs["Records"].as_array().unwrap().len(),
+            2,
+            "{s_arn}: {recs}"
+        );
+    }
+}

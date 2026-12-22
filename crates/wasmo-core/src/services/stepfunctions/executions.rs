@@ -256,6 +256,7 @@ pub(super) fn call(
                 .region(ctx)
                 .executions
                 .get_mut(&arn)
+                .filter(|e| !e.hidden)
                 .ok_or_else(|| no_execution(&arn))?;
             if ex.status != "RUNNING" {
                 return Err(err(
@@ -299,6 +300,7 @@ pub(super) fn call(
                 .region(ctx)
                 .executions
                 .get_mut(&arn)
+                .filter(|e| !e.hidden)
                 .ok_or_else(|| no_execution(&arn))?;
             if !redrivable(ex) {
                 return Err(err(
@@ -317,6 +319,7 @@ pub(super) fn call(
                 .region(ctx)
                 .executions
                 .get(arn)
+                .filter(|e| !e.hidden)
                 .ok_or_else(|| no_execution(arn))?;
             let items = ex
                 .map_runs
@@ -372,7 +375,7 @@ fn map_run(
     let ex = region
         .executions
         .values_mut()
-        .find(|e| e.map_runs.iter().any(|r| r.arn == arn))
+        .find(|e| !e.hidden && e.map_runs.iter().any(|r| r.arn == arn))
         .ok_or_else(missing)?;
     let exec_arn = ex.arn.clone();
     let run = ex
@@ -494,6 +497,7 @@ fn test_state(
     sfn.region(ctx).executions.insert(arn.clone(), ex);
     sfn.effects(ctx, &arn, fx);
     if let Some(out) = done {
+        sfn.region(ctx).executions.shift_remove(&arn);
         return Ok(out);
     }
     ctx.awaiting = token;

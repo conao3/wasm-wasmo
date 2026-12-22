@@ -95,7 +95,11 @@ fn condition(op: &str, key: &str, expected: &[String], ctx: &Context) -> bool {
     let Some(actual) = actual.filter(|a| !a.is_empty()) else {
         return if_exists || op.contains("Not") && quantifier.is_some();
     };
-    let num = |s: &str| s.parse::<f64>().ok();
+    if expected.is_empty() {
+        return false;
+    }
+    let num = |s: &str| s.parse::<f64>().ok().filter(|n| n.is_finite());
+    let date = |s: &str| crate::codec::time::parse_any(s, "").filter(|t| t.is_finite());
     let test = |a: &str, e: &str| -> bool {
         match op {
             "StringEquals" => a == e,
@@ -107,30 +111,22 @@ fn condition(op: &str, key: &str, expected: &[String], ctx: &Context) -> bool {
             "ArnEquals" | "ArnLike" => glob(e, a, false),
             "ArnNotEquals" | "ArnNotLike" => !glob(e, a, false),
             "Bool" => a.eq_ignore_ascii_case(e),
-            "NumericEquals" => num(a) == num(e),
-            "NumericNotEquals" => num(a) != num(e),
+            "NumericEquals" => num(a).zip(num(e)).is_some_and(|(a, e)| a == e),
+            "NumericNotEquals" => num(a).zip(num(e)).is_some_and(|(a, e)| a != e),
             "NumericLessThan" => num(a).zip(num(e)).is_some_and(|(a, e)| a < e),
             "NumericLessThanEquals" => num(a).zip(num(e)).is_some_and(|(a, e)| a <= e),
             "NumericGreaterThan" => num(a).zip(num(e)).is_some_and(|(a, e)| a > e),
             "NumericGreaterThanEquals" => num(a).zip(num(e)).is_some_and(|(a, e)| a >= e),
-            "DateEquals"
-            | "DateLessThan"
-            | "DateGreaterThan"
-            | "DateLessThanEquals"
-            | "DateGreaterThanEquals"
-            | "DateNotEquals" => {
-                let (x, y) = (a.cmp(e), op);
-                match y {
-                    "DateEquals" => x.is_eq(),
-                    "DateNotEquals" => !x.is_eq(),
-                    "DateLessThan" => x.is_lt(),
-                    "DateGreaterThan" => x.is_gt(),
-                    "DateLessThanEquals" => x.is_le(),
-                    _ => x.is_ge(),
-                }
+            "DateEquals" => date(a).zip(date(e)).is_some_and(|(a, e)| a == e),
+            "DateNotEquals" => date(a).zip(date(e)).is_some_and(|(a, e)| a != e),
+            "DateLessThan" => date(a).zip(date(e)).is_some_and(|(a, e)| a < e),
+            "DateGreaterThan" => date(a).zip(date(e)).is_some_and(|(a, e)| a > e),
+            "DateLessThanEquals" => date(a).zip(date(e)).is_some_and(|(a, e)| a <= e),
+            "DateGreaterThanEquals" => date(a).zip(date(e)).is_some_and(|(a, e)| a >= e),
+            "IpAddress" => crate::services::pattern::ip_matches(e, a),
+            "NotIpAddress" => {
+                a.parse::<std::net::IpAddr>().is_ok() && !crate::services::pattern::ip_matches(e, a)
             }
-            "IpAddress" => a == e || e.split('/').next() == Some(a),
-            "NotIpAddress" => !(a == e || e.split('/').next() == Some(a)),
             _ => false,
         }
     };
@@ -388,5 +384,125 @@ mod tests {
         assert!(parse(r#"{"Statement":[]}"#).is_err());
         assert!(parse(r#"{"Statement":[{"Effect":"Maybe","Action":"*"}]}"#).is_err());
         assert!(parse(r#"{"Statement":[{"Effect":"Allow"}]}"#).is_err());
+    }
+
+    #[test]
+    fn cidr_date_and_numeric_condition_semantics() {
+        let ip_policy = src(
+            r#"{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*","Condition":{"IpAddress":{"aws:SourceIp":["10.0.0.0/24","2001:db8::/32"]},"NotIpAddress":{"aws:SourceIp":"10.0.0.99/32"}}}]}"#,
+        );
+        let mut ctx = Context::new();
+        ctx.insert("aws:SourceIp".into(), vec!["10.0.0.42".into()]);
+        assert_eq!(
+            evaluate(
+                std::slice::from_ref(&ip_policy),
+                None,
+                "s3:GetObject",
+                "*",
+                &ctx
+            )
+            .decision,
+            "allowed"
+        );
+        ctx.insert("aws:SourceIp".into(), vec!["10.0.0.99".into()]);
+        assert_eq!(
+            evaluate(
+                std::slice::from_ref(&ip_policy),
+                None,
+                "s3:GetObject",
+                "*",
+                &ctx
+            )
+            .decision,
+            "implicitDeny"
+        );
+        ctx.insert("aws:SourceIp".into(), vec!["2001:db8::1".into()]);
+        assert_eq!(
+            evaluate(
+                std::slice::from_ref(&ip_policy),
+                None,
+                "s3:GetObject",
+                "*",
+                &ctx
+            )
+            .decision,
+            "allowed"
+        );
+
+        let date_policy = src(
+            r#"{"Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*","Condition":{"DateEquals":{"aws:CurrentTime":"2026-01-01T00:00:00Z"},"DateGreaterThan":{"aws:TokenIssueTime":"2025-12-31T23:00:00+00:00"}}}]}"#,
+        );
+        let mut dctx = Context::new();
+        dctx.insert(
+            "aws:CurrentTime".into(),
+            vec!["2026-01-01T09:00:00+09:00".into()],
+        );
+        dctx.insert(
+            "aws:TokenIssueTime".into(),
+            vec!["2026-01-01T08:30:00+09:00".into()],
+        );
+        assert_eq!(
+            evaluate(
+                std::slice::from_ref(&date_policy),
+                None,
+                "s3:GetObject",
+                "*",
+                &dctx
+            )
+            .decision,
+            "allowed"
+        );
+
+        let num_policy = src(
+            r#"{"Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*","Condition":{"NumericEquals":{"custom:Count":"not-a-number"}}},{"Effect":"Allow","Action":"s3:PutObject","Resource":"*","Condition":{"NumericNotEquals":{"custom:Count":"10"}}}]}"#,
+        );
+        let mut nctx = Context::new();
+        nctx.insert("custom:Count".into(), vec!["also-not-a-number".into()]);
+        assert_eq!(
+            evaluate(
+                std::slice::from_ref(&num_policy),
+                None,
+                "s3:GetObject",
+                "*",
+                &nctx
+            )
+            .decision,
+            "implicitDeny"
+        );
+        assert_eq!(
+            evaluate(
+                std::slice::from_ref(&num_policy),
+                None,
+                "s3:PutObject",
+                "*",
+                &nctx
+            )
+            .decision,
+            "implicitDeny"
+        );
+        nctx.insert("custom:Count".into(), vec!["NaN".into()]);
+        assert_eq!(
+            evaluate(
+                std::slice::from_ref(&num_policy),
+                None,
+                "s3:PutObject",
+                "*",
+                &nctx
+            )
+            .decision,
+            "implicitDeny"
+        );
+        nctx.insert("custom:Count".into(), vec!["11".into()]);
+        assert_eq!(
+            evaluate(
+                std::slice::from_ref(&num_policy),
+                None,
+                "s3:PutObject",
+                "*",
+                &nctx
+            )
+            .decision,
+            "allowed"
+        );
     }
 }

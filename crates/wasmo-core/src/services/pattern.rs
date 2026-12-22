@@ -229,6 +229,28 @@ fn parse_cidr(s: &str) -> Option<(u32, u32)> {
     Some((parse_ipv4(net)?, mask))
 }
 
+/// Checks whether `ip` matches an IPv4/IPv6 address or CIDR range `pattern`.
+pub(crate) fn ip_matches(pattern: &str, ip: &str) -> bool {
+    use std::net::IpAddr;
+    let Ok(addr) = ip.parse::<IpAddr>() else {
+        return false;
+    };
+    match pattern.split_once('/') {
+        Some((net, len)) => match (net.parse::<IpAddr>(), addr, len.parse::<u32>()) {
+            (Ok(IpAddr::V4(n)), IpAddr::V4(a), Ok(l)) if l <= 32 => {
+                let mask = if l == 0 { 0 } else { u32::MAX << (32 - l) };
+                u32::from(a) & mask == u32::from(n) & mask
+            }
+            (Ok(IpAddr::V6(n)), IpAddr::V6(a), Ok(l)) if l <= 128 => {
+                let mask = if l == 0 { 0 } else { u128::MAX << (128 - l) };
+                u128::from(a) & mask == u128::from(n) & mask
+            }
+            _ => false,
+        },
+        None => pattern.parse::<IpAddr>().is_ok_and(|n| n == addr),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

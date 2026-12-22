@@ -226,22 +226,55 @@ impl StepFunctions {
                     }
                     Effect::Finished => {
                         let parent = self.children.remove(&exec);
-                        let Some(ex) = self.region(ctx).executions.get(&exec) else {
-                            continue;
-                        };
-                        if let Some(token) = ex.sync.clone() {
-                            let out = if ex.single {
-                                executions::test_output(ex)
-                            } else {
-                                sync_output(ex)
+                        let (hidden, settled, child_res) = {
+                            let Some(ex) = self.region(ctx).executions.get(&exec) else {
+                                continue;
                             };
+                            let settled = ex.sync.clone().map(|token| {
+                                let out = if ex.single {
+                                    executions::test_output(ex)
+                                } else {
+                                    sync_output(ex)
+                                };
+                                (token, out)
+                            });
+                            let child_res = parent.as_ref().map(|p| child_result(ex, p.json));
+                            (ex.hidden, settled, child_res)
+                        };
+                        if let Some((token, out)) = settled {
                             ctx.settle(token, Ok(out));
                         }
-                        status_event(ctx, ex);
-                        let Some(parent) = parent else {
+                        if let Some(ex) = self.region(ctx).executions.get(&exec)
+                            && ex.kind == "STANDARD"
+                        {
+                            let ex_arn = ex.arn.clone();
+                            let machine_arn = ex.machine_arn.clone();
+                            let name = ex.name.clone();
+                            let status = ex.status.clone();
+                            let start_ms = ex.start_ms;
+                            let stop_ms = ex.stop_ms;
+                            let input = ex.input.clone();
+                            let output = ex.output.clone();
+                            let failure = ex.failure.clone();
+                            emit_status_event(
+                                ctx,
+                                &ex_arn,
+                                &machine_arn,
+                                &name,
+                                &status,
+                                start_ms,
+                                stop_ms,
+                                &input,
+                                &output,
+                                &failure,
+                            );
+                        }
+                        if hidden {
+                            self.region(ctx).executions.shift_remove(&exec);
+                        }
+                        let (Some(parent), Some(result)) = (parent, child_res) else {
                             continue;
                         };
-                        let result = child_result(ex, parent.json);
                         let mut more = Vec::new();
                         if let Some(p) = self.region(ctx).executions.get_mut(&parent.execution) {
                             p.resolve(parent.run, result, ctx, &mut more);
@@ -315,16 +348,25 @@ fn sync_output(ex: &Execution) -> Value {
 }
 
 /// `Step Functions Execution Status Change` on the default event bus.
-fn status_event(ctx: &mut Ctx<'_>, ex: &Execution) {
-    if ex.kind != "STANDARD" {
-        return;
-    }
+#[allow(clippy::too_many_arguments)]
+fn emit_status_event(
+    ctx: &mut Ctx<'_>,
+    arn: &str,
+    machine_arn: &str,
+    name: &str,
+    status: &str,
+    start_ms: f64,
+    stop_ms: Option<f64>,
+    input: &str,
+    output: &Option<String>,
+    failure: &Option<Failure>,
+) {
     let now = ctx.now_ms() / 1000.0;
     let event_id = ctx.uuid();
-    let stop = ex.stop_ms.map(|s| json!(s as i64));
+    let stop = stop_ms.map(|s| json!(s as i64));
     ctx.deliver(Delivery {
         target: ctx.arn("events", "event-bus/default"),
-        source: ex.arn.clone(),
+        source: arn.to_string(),
         body: json!({
             "version": "0",
             "id": event_id,
@@ -333,18 +375,18 @@ fn status_event(ctx: &mut Ctx<'_>, ex: &Execution) {
             "account": ctx.account,
             "time": format_iso8601(now.floor()),
             "region": ctx.region,
-            "resources": [ex.arn],
+            "resources": [arn],
             "detail": {
-                "executionArn": ex.arn,
-                "stateMachineArn": ex.machine_arn,
-                "name": ex.name,
-                "status": ex.status,
-                "startDate": ex.start_ms as i64,
+                "executionArn": arn,
+                "stateMachineArn": machine_arn,
+                "name": name,
+                "status": status,
+                "startDate": start_ms as i64,
                 "stopDate": stop,
-                "input": ex.input,
-                "output": ex.output,
-                "error": ex.failure.as_ref().map(|f| f.error.clone()),
-                "cause": ex.failure.as_ref().map(|f| f.cause.clone()),
+                "input": input,
+                "output": output,
+                "error": failure.as_ref().map(|f| f.error.clone()),
+                "cause": failure.as_ref().map(|f| f.cause.clone()),
             },
         })
         .to_string(),

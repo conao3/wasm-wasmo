@@ -22,6 +22,7 @@ use attr::{Attr, Item};
 use number::Num;
 
 const TTL_HORIZON_SECS: f64 = 5.0 * 365.0 * 86400.0;
+pub(crate) const TOKEN_WINDOW_MS: f64 = 10.0 * 60.0 * 1000.0;
 
 pub(crate) fn validation(message: impl Into<String>) -> AwsError {
     AwsError::new(400, "ValidationException", message)
@@ -127,7 +128,7 @@ pub struct Backup {
 pub struct Region {
     pub tables: BTreeMap<String, Table>,
     pub backups: BTreeMap<String, Backup>,
-    pub tx_tokens: HashMap<String, (Value, f64)>,
+    pub tx_tokens: HashMap<String, ([u8; 32], f64)>,
     pub policies: BTreeMap<String, (String, String)>,
     pub global_tables: BTreeMap<String, (Vec<String>, f64)>,
     pub exports: BTreeMap<String, Value>,
@@ -136,10 +137,13 @@ pub struct Region {
     pub kinesis: BTreeMap<String, Vec<Value>>,
     pub streams: BTreeMap<String, streams::Stream>,
     pub stream_seq: u64,
+    pub stream_label_ms: i64,
 }
 
 impl Region {
     fn tick(&mut self, now_ms: f64) {
+        self.tx_tokens
+            .retain(|_, (_, at)| now_ms - *at < TOKEN_WINDOW_MS);
         let now = now_ms / 1000.0;
         for t in self.tables.values_mut() {
             if t.status != "ACTIVE" {
