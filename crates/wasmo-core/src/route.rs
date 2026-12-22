@@ -96,6 +96,11 @@ pub struct ExecuteApi {
 /// `{api}.execute-api.{region}.localhost`), and the path form
 /// `/restapis/{api}/{stage}/_user_request_/{path}` on any host.
 pub fn execute_api(host: &str, path: &str) -> Option<ExecuteApi> {
+    execute_api_for(host, path, None)
+}
+
+pub fn execute_api_for(host: &str, path: &str, signed_service: Option<&str>) -> Option<ExecuteApi> {
+    let allows_execute_api = matches!(signed_service, None | Some("execute-api"));
     let hostname = match host.rsplit_once(':') {
         Some((h, port)) if port.bytes().all(|b| b.is_ascii_digit()) => h,
         _ => host,
@@ -103,6 +108,7 @@ pub fn execute_api(host: &str, path: &str) -> Option<ExecuteApi> {
     if let Some((id, rest)) = hostname.split_once(".execute-api.")
         && !id.is_empty()
         && !id.contains('.')
+        && allows_execute_api
     {
         let label = rest.split('.').next().unwrap_or_default();
         let region = if is_region(label) {
@@ -115,6 +121,9 @@ pub fn execute_api(host: &str, path: &str) -> Option<ExecuteApi> {
             region: region.to_string(),
             path: path.to_string(),
         });
+    }
+    if !allows_execute_api {
+        return None;
     }
     let rest = path.strip_prefix("/restapis/")?;
     let (id, rest) = rest.split_once('/')?;

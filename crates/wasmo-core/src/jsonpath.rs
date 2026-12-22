@@ -4,6 +4,8 @@
 
 use serde_json::{Map, Value};
 
+const MAX_JSONPATH_DEPTH: usize = 64;
+
 #[derive(Debug, Clone, PartialEq)]
 enum Seg {
     Key(String),
@@ -15,7 +17,14 @@ enum Seg {
 }
 
 fn parse(path: &str) -> Result<Vec<Seg>, String> {
+    parse_depth(path, 0)
+}
+
+fn parse_depth(path: &str, depth: usize) -> Result<Vec<Seg>, String> {
     let bad = || format!("Invalid JSONPath: '{path}'");
+    if depth > MAX_JSONPATH_DEPTH {
+        return Err(bad());
+    }
     let rest = path.strip_prefix('$').ok_or_else(bad)?;
     let mut segs = Vec::new();
     let b = rest.as_bytes();
@@ -41,7 +50,7 @@ fn parse(path: &str) -> Result<Vec<Seg>, String> {
             }
             b'[' => {
                 let close = matching(rest, i).ok_or_else(bad)?;
-                segs.push(bracket(&rest[i + 1..close]).ok_or_else(bad)?);
+                segs.push(bracket(&rest[i + 1..close], depth).ok_or_else(bad)?);
                 i = close + 1;
             }
             _ => return Err(bad()),
@@ -56,10 +65,16 @@ fn ident(s: &str, start: usize) -> (String, usize) {
 }
 
 fn matching(s: &str, open: usize) -> Option<usize> {
-    let mut depth = 0;
+    let mut depth = 0i32;
     let mut quote = None;
+    let mut escaped = false;
     for (i, c) in s[open..].char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
         match (quote, c) {
+            (Some(_), '\\') => escaped = true,
             (Some(q), c) if c == q => quote = None,
             (Some(_), _) => {}
             (None, '\'' | '"') => quote = Some(c),
@@ -76,52 +91,118 @@ fn matching(s: &str, open: usize) -> Option<usize> {
     None
 }
 
-fn bracket(inner: &str) -> Option<Seg> {
+fn unescape_quoted(inner: &str) -> Option<String> {
+    let (quote, body) = if let Some(b) = inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))
+    {
+        ('\'', b)
+    } else {
+        let b = inner.strip_prefix('"').and_then(|s| s.strip_suffix('"'))?;
+        ('"', b)
+    };
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some(q) if q == quote => out.push(q),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => return None,
+            }
+        } else if c == quote {
+            return None;
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+fn bracket(inner: &str, depth: usize) -> Option<Seg> {
     let inner = inner.trim();
     if inner == "*" {
         return Some(Seg::Wild);
     }
-    if let Some(q) = inner
-        .strip_prefix('\'')
-        .and_then(|s| s.strip_suffix('\''))
-        .or_else(|| inner.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
+    if (inner.starts_with('\'') || inner.starts_with('"'))
+        && let Some(key) = unescape_quoted(inner)
     {
-        return Some(Seg::Key(q.to_string()));
+        return Some(Seg::Key(key));
     }
     if let Some(f) = inner.strip_prefix("?(").and_then(|s| s.strip_suffix(')')) {
-        return filter(f.trim());
+        return filter(f.trim(), depth + 1);
     }
     if inner.contains(':') {
-        let mut parts = inner.split(':');
+        let parts: Vec<&str> = inner.split(':').collect();
+        if parts.len() > 3 {
+            return None;
+        }
         let num = |s: Option<&str>| -> Option<Option<i64>> {
             match s.map(str::trim) {
                 None | Some("") => Some(None),
                 Some(n) => n.parse().ok().map(Some),
             }
         };
-        let start = num(parts.next())?;
-        let end = num(parts.next())?;
-        let step = num(parts.next())?.unwrap_or(1);
+        let start = num(parts.first().copied())?;
+        let end = num(parts.get(1).copied())?;
+        let step = num(parts.get(2).copied())?.unwrap_or(1);
         return (step != 0).then_some(Seg::Slice(start, end, step));
     }
     inner.parse().ok().map(Seg::Index)
 }
 
-fn filter(expr: &str) -> Option<Seg> {
-    let rest = expr.strip_prefix('@')?;
-    for op in ["==", "!=", "<=", ">=", "<", ">"] {
-        if let Some((lhs, rhs)) = rest.split_once(op) {
-            let segs = parse(&format!("${}", lhs.trim())).ok()?;
-            let rhs = rhs.trim();
-            let lit = if let Some(s) = rhs.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-                Value::String(s.to_string())
-            } else {
-                serde_json::from_str(rhs).ok()?
-            };
-            return Some(Seg::Filter(segs, Some((op.to_string(), lit))));
+fn find_filter_op(s: &str) -> Option<(usize, &'static str)> {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut bracket_depth = 0i32;
+    let bytes = s.as_bytes();
+    for (i, c) in s.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, c) {
+            (Some(_), '\\') => escaped = true,
+            (Some(q), ch) if ch == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '[') => bracket_depth += 1,
+            (None, ']') => bracket_depth -= 1,
+            (None, _) if bracket_depth == 0 => {
+                for op in ["==", "!=", "<=", ">=", "<", ">"] {
+                    if bytes[i..].starts_with(op.as_bytes()) {
+                        return Some((i, op));
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    Some(Seg::Filter(parse(&format!("${}", rest.trim())).ok()?, None))
+    None
+}
+
+fn filter(expr: &str, depth: usize) -> Option<Seg> {
+    let rest = expr.strip_prefix('@')?;
+    if let Some((at, op)) = find_filter_op(rest) {
+        let lhs = rest[..at].trim();
+        let rhs = rest[at + op.len()..].trim();
+        let segs = parse_depth(&format!("${lhs}"), depth).ok()?;
+        let lit = if rhs.starts_with('\'') {
+            Value::String(unescape_quoted(rhs)?)
+        } else {
+            serde_json::from_str(rhs).ok()?
+        };
+        return Some(Seg::Filter(segs, Some((op.to_string(), lit))));
+    }
+    Some(Seg::Filter(
+        parse_depth(&format!("${}", rest.trim()), depth).ok()?,
+        None,
+    ))
 }
 
 fn definite(segs: &[Seg]) -> bool {
@@ -130,8 +211,9 @@ fn definite(segs: &[Seg]) -> bool {
 }
 
 fn index(len: usize, i: i64) -> Option<usize> {
-    let i = if i < 0 { len as i64 + i } else { i };
-    (0..len as i64).contains(&i).then_some(i as usize)
+    let len_i64 = i64::try_from(len).ok()?;
+    let i = if i < 0 { len_i64.checked_add(i)? } else { i };
+    (0..len_i64).contains(&i).then_some(i as usize)
 }
 
 fn walk<'a>(v: &'a Value, segs: &[Seg], out: &mut Vec<&'a Value>) {
@@ -160,20 +242,48 @@ fn walk<'a>(v: &'a Value, segs: &[Seg], out: &mut Vec<&'a Value>) {
         Seg::Slice(start, end, step) => {
             if let Some(a) = v.as_array() {
                 let len = a.len() as i64;
-                let clamp = |x: i64| if x < 0 { (len + x).max(0) } else { x.min(len) };
                 if *step > 0 {
+                    let clamp = |x: i64| {
+                        if x < 0 {
+                            len.saturating_add(x).max(0)
+                        } else {
+                            x.min(len)
+                        }
+                    };
                     let mut i = start.map_or(0, clamp);
                     let end = end.map_or(len, clamp);
                     while i < end {
                         walk(&a[i as usize], rest, out);
-                        i += step;
+                        let Some(next) = i.checked_add(*step) else {
+                            break;
+                        };
+                        i = next;
                     }
                 } else {
-                    let mut i = start.map_or(len - 1, |s| clamp(s).min(len - 1));
-                    let end = end.map_or(-1, clamp);
+                    let clamp_start = |x: i64| {
+                        if x < 0 {
+                            len.saturating_add(x).max(-1)
+                        } else {
+                            x.min(len - 1)
+                        }
+                    };
+                    let clamp_end = |x: i64| {
+                        if x < 0 {
+                            len.saturating_add(x).max(-1)
+                        } else {
+                            x.min(len)
+                        }
+                    };
+                    let mut i = start.map_or(len - 1, clamp_start);
+                    let end = end.map_or(-1, clamp_end);
                     while i > end {
-                        walk(&a[i as usize], rest, out);
-                        i += step;
+                        if i >= 0 && (i as usize) < a.len() {
+                            walk(&a[i as usize], rest, out);
+                        }
+                        let Some(next) = i.checked_add(*step) else {
+                            break;
+                        };
+                        i = next;
                     }
                 }
             }
@@ -327,6 +437,23 @@ mod tests {
             Some(json!(["y"]))
         );
         assert!(get(&v, "a.b").is_err());
+    }
+
+    #[test]
+    fn handles_negative_step_slices_quoted_operators_and_rejects_4_part_slices() {
+        let arr = json!([10, 20, 30]);
+        assert_eq!(get(&arr, "$[2:-10:-1]").unwrap(), Some(json!([30, 20, 10])));
+        assert!(get(&arr, "$[0:2:1:1]").is_err());
+
+        let items = json!([{"s": "a==b"}, {"s": "c\'d"}]);
+        assert_eq!(
+            get(&items, "$[?(@.s != 'a==b')]").unwrap(),
+            Some(json!([{"s": "c'd"}]))
+        );
+        assert_eq!(
+            get(&items, "$[?(@.s == 'c\\'d')]").unwrap(),
+            Some(json!([{"s": "c'd"}]))
+        );
     }
 
     #[test]

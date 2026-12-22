@@ -1,3 +1,5 @@
+mod common;
+
 use wasmo_core::Emulator;
 use wasmo_core::env::FixedEnv;
 use wasmo_core::wire::{Request, RequestMeta, Response};
@@ -185,4 +187,135 @@ fn bucket_location_is_a_bare_document() {
         text(&res),
         "<LocationConstraint xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></LocationConstraint>"
     );
+}
+
+#[test]
+fn s3_scoped_restapis_path_is_not_hijacked_by_execute_api() {
+    let mut emu = emulator();
+    assert_eq!(
+        send(&mut emu, "PUT", "http://wasmo.local/restapis", &[], b"").status,
+        200
+    );
+    let put = send(
+        &mut emu,
+        "PUT",
+        "http://wasmo.local/restapis/a/b/_user_request_/k",
+        &[],
+        b"payload-in-s3",
+    );
+    assert_eq!(put.status, 200, "{}", text(&put));
+    let get = send(
+        &mut emu,
+        "GET",
+        "http://wasmo.local/restapis/a/b/_user_request_/k",
+        &[],
+        b"",
+    );
+    assert_eq!(get.status, 200);
+    assert_eq!(get.body, b"payload-in-s3");
+
+    let bad_target = emu.handle(&Request::from_meta(
+        RequestMeta {
+            method: "POST".into(),
+            url: "http://wasmo.local/".into(),
+            headers: vec![
+                ("host".into(), "wasmo.local".into()),
+                (
+                    "authorization".into(),
+                    "AWS4-HMAC-SHA256 Credential=test/20260101/us-east-1/dynamodb/aws4_request, SignedHeaders=host, Signature=x".into(),
+                ),
+                ("content-type".into(), "application/x-amz-json-1.0".into()),
+                ("x-amz-target".into(), "WrongPrefix_20990101.ListTables".into()),
+            ],
+        },
+        b"{}".to_vec(),
+    ));
+    assert_eq!(bad_target.status, 400);
+    let err: serde_json::Value = serde_json::from_slice(&bad_target.body).unwrap();
+    assert_eq!(err["__type"], "UnknownOperationException");
+}
+
+#[test]
+fn fanout_delivers_beyond_hop_limit_while_cyclic_forwarding_terminates() {
+    use serde_json::json;
+
+    let mut m = common::Mock::new();
+    let create_topic = m.query("sns", &[("Action", "CreateTopic"), ("Name", "wide")]);
+    let topic_arn = common::xml_text(&create_topic, "TopicArn");
+    let mut urls = Vec::with_capacity(300);
+    for i in 0..300 {
+        let (url, arn) = m.queue(&format!("q-{i}"));
+        m.query(
+            "sns",
+            &[
+                ("Action", "Subscribe"),
+                ("TopicArn", &topic_arn),
+                ("Protocol", "sqs"),
+                ("Endpoint", &arn),
+            ],
+        );
+        urls.push(url);
+    }
+    m.query(
+        "sns",
+        &[
+            ("Action", "Publish"),
+            ("TopicArn", &topic_arn),
+            ("Message", "broadcast"),
+        ],
+    );
+    for (i, url) in urls.iter().enumerate() {
+        let msgs = m.receive(url);
+        assert_eq!(msgs.len(), 1, "queue {i} missed fan-out delivery");
+    }
+
+    let b1 = m.ok(
+        "events",
+        "AWSEvents.CreateEventBus",
+        json!({ "Name": "bus-a" }),
+    )["EventBusArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b2 = m.ok(
+        "events",
+        "AWSEvents.CreateEventBus",
+        json!({ "Name": "bus-b" }),
+    )["EventBusArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for (bus, target) in [("bus-a", &b2), ("bus-b", &b1)] {
+        m.ok(
+            "events",
+            "AWSEvents.PutRule",
+            json!({
+                "Name": "loop",
+                "EventBusName": bus,
+                "EventPattern": json!({ "source": ["loop.test"] }).to_string(),
+            }),
+        );
+        m.ok(
+            "events",
+            "AWSEvents.PutTargets",
+            json!({
+                "Rule": "loop",
+                "EventBusName": bus,
+                "Targets": [{ "Id": "next", "Arn": target }],
+            }),
+        );
+    }
+    let out = m.ok(
+        "events",
+        "AWSEvents.PutEvents",
+        json!({
+            "Entries": [{
+                "EventBusName": "bus-a",
+                "Source": "loop.test",
+                "DetailType": "ping",
+                "Detail": "{}",
+            }]
+        }),
+    );
+    assert_eq!(out["FailedEntryCount"], 0);
 }

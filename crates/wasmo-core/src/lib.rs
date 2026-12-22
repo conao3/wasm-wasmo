@@ -86,32 +86,50 @@ impl<E: Env> Emulator<E> {
         self.env.random_fill(&mut rid);
         let request_id: String = rid.iter().map(|b| format!("{b:02x}")).collect();
         let host = req.header("host").unwrap_or("wasmo.local").to_string();
-        if let Some(api) = route::execute_api(&host, &req.path) {
+        let route = Route::from_request(req);
+        if let Some(api) = route::execute_api_for(&host, &req.path, route.service.as_deref()) {
             return self.serve(req, api);
         }
-        let route = Route::from_request(req);
         let Some(name) = route.service.as_deref() else {
             return Response::text(
                 400,
                 "wasmo: unable to determine the target service".to_string(),
             );
         };
+        let Some(fallback_index) = self.services.iter().position(|s| s.signing_name() == name)
+        else {
+            return Response::text(400, format!("wasmo: service '{name}' is not emulated"));
+        };
         let target_prefix = req
             .header("x-amz-target")
             .and_then(|t| t.split_once('.'))
             .map(|(p, _)| p);
-        let Some(index) = self
-            .services
-            .iter()
-            .position(|s| {
-                s.signing_name() == name
-                    && s.accepts(req)
-                    && target_prefix
-                        .is_none_or(|p| s.model().metadata.target_prefix.as_deref() == Some(p))
-            })
-            .or_else(|| self.services.iter().position(|s| s.signing_name() == name))
-        else {
-            return Response::text(400, format!("wasmo: service '{name}' is not emulated"));
+        let matched_index = self.services.iter().position(|s| {
+            s.signing_name() == name
+                && s.accepts(req)
+                && target_prefix
+                    .is_none_or(|p| s.model().metadata.target_prefix.as_deref() == Some(p))
+        });
+        let index = match (matched_index, target_prefix) {
+            (Some(i), _) => i,
+            (None, Some(prefix)) => {
+                let model = self.services[fallback_index].model();
+                let protocol = request_protocol(model, req);
+                let mut res = serialize_error(
+                    model,
+                    protocol,
+                    None,
+                    &AwsError::new(
+                        400,
+                        "UnknownOperationException",
+                        format!("wasmo: unknown X-Amz-Target prefix '{prefix}'"),
+                    ),
+                    &request_id,
+                );
+                stamp(&mut res, protocol, request_id);
+                return res;
+            }
+            (None, None) => fallback_index,
         };
         let service = &mut self.services[index];
         let model = service.model();
@@ -347,11 +365,9 @@ impl<E: Env> Emulator<E> {
     }
 
     fn drain(&mut self, endpoint: &str) {
-        let mut hops = 0;
         for _ in 0..MAX_STEPS {
             if let Some(d) = self.deliveries.pop_front() {
-                hops += 1;
-                if hops <= MAX_DELIVERY_HOPS {
+                if d.hops < MAX_DELIVERY_HOPS {
                     self.deliver(d, endpoint);
                 }
             } else if let Some((origin, call)) = self.calls.pop_front() {
@@ -365,6 +381,35 @@ impl<E: Env> Emulator<E> {
         self.deliveries.clear();
         self.calls.clear();
         self.settled.clear();
+        let pending_waiters: Vec<(String, Waiter)> = self.waiters.drain().collect();
+        for (token, waiter) in pending_waiters {
+            match waiter {
+                Waiter::Sdk(d) => {
+                    let model = self.services[d.service].model();
+                    let op = model.operations.get(&d.operation);
+                    let mut err = AwsError::new(
+                        500,
+                        "InternalFailure",
+                        "wasmo: exceeded maximum internal dispatch steps",
+                    );
+                    err.sender_fault = false;
+                    let mut res = serialize_error(model, d.protocol, op, &err, &d.request_id);
+                    stamp(&mut res, d.protocol, d.request_id);
+                    self.ready.push((token, res));
+                }
+                Waiter::Raw => {
+                    self.ready.push((
+                        token,
+                        Response::new(
+                            500,
+                            "application/json",
+                            br#"{"message":"Internal server error"}"#.to_vec(),
+                        ),
+                    ));
+                }
+                Waiter::Call { .. } => {}
+            }
+        }
     }
 
     fn run_call(&mut self, origin: usize, call: Call, endpoint: &str) {
@@ -548,20 +593,28 @@ impl<E: Env> Emulator<E> {
         let Some(arn) = Arn::parse(&d.target) else {
             return;
         };
+        let next_hops = d.hops + 1;
         let mut ctx = Ctx::new(arn.account, arn.region, endpoint, &mut self.env);
         let index = self
             .services
             .iter()
             .position(|s| s.arn_service() == arn.service);
         let delivered = index.is_some_and(|i| self.services[i].deliver(&mut ctx, arn.resource, &d));
-        let fx = ctx.effects();
+        let mut fx = ctx.effects();
+        for item in &mut fx.outbox {
+            item.hops = next_hops;
+        }
         if let Some(i) = index {
             self.absorb(i, fx);
         }
-        if !delivered && let Some(dlq) = d.dead_letter.clone() {
+        if !delivered
+            && next_hops < MAX_DELIVERY_HOPS
+            && let Some(dlq) = d.dead_letter.clone()
+        {
             self.deliveries.push_back(Delivery {
                 target: dlq,
                 dead_letter: None,
+                hops: next_hops,
                 ..d
             });
         }

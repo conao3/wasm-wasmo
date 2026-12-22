@@ -235,3 +235,79 @@ fn weighted_counts_compute_percentiles_in_constant_memory() {
         assert_eq!(err["__type"], "InvalidParameterValueException");
     }
 }
+
+#[test]
+fn composite_alarm_evaluates_unparenthesized_alarm_references() {
+    let mut emu = emulator();
+    for (name, state) in [("a", "ALARM"), ("b", "OK")] {
+        let put = emu.handle(&request(
+            "/",
+            &[
+                ("Content-Type", "application/x-amz-json-1.0"),
+                (
+                    "X-Amz-Target",
+                    "GraniteServiceVersion20100801.PutMetricAlarm",
+                ),
+            ],
+            serde_json::json!({
+                "AlarmName": name,
+                "MetricName": "Hits",
+                "Namespace": "App",
+                "Statistic": "Sum",
+                "Period": 60,
+                "EvaluationPeriods": 1,
+                "Threshold": 1.0,
+                "ComparisonOperator": "GreaterThanThreshold",
+            })
+            .to_string()
+            .as_bytes(),
+        ));
+        assert_eq!(put.status, 200);
+        let set = emu.handle(&request(
+            "/",
+            &[
+                ("Content-Type", "application/x-amz-json-1.0"),
+                (
+                    "X-Amz-Target",
+                    "GraniteServiceVersion20100801.SetAlarmState",
+                ),
+            ],
+            serde_json::json!({
+                "AlarmName": name,
+                "StateValue": state,
+                "StateReason": "manual",
+            })
+            .to_string()
+            .as_bytes(),
+        ));
+        assert_eq!(set.status, 200);
+    }
+
+    let comp = emu.handle(&request(
+        "/",
+        &[
+            ("Content-Type", "application/x-amz-json-1.0"),
+            (
+                "X-Amz-Target",
+                "GraniteServiceVersion20100801.PutCompositeAlarm",
+            ),
+        ],
+        br#"{"AlarmName":"both-or","AlarmRule":"ALARM a OR ALARM b"}"#,
+    ));
+    assert_eq!(comp.status, 200, "{}", String::from_utf8_lossy(&comp.body));
+
+    let desc = emu.handle(&request(
+        "/",
+        &[
+            ("Content-Type", "application/x-amz-json-1.0"),
+            (
+                "X-Amz-Target",
+                "GraniteServiceVersion20100801.DescribeAlarms",
+            ),
+        ],
+        br#"{"AlarmNames":["both-or"],"AlarmTypes":["CompositeAlarm"]}"#,
+    ));
+    assert_eq!(desc.status, 200);
+    let body: serde_json::Value = serde_json::from_slice(&desc.body).unwrap();
+    assert_eq!(body["CompositeAlarms"][0]["StateValue"], "ALARM");
+}

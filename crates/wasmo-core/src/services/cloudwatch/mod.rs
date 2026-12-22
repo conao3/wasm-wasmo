@@ -552,7 +552,9 @@ fn rule_state(region: &Region, rule: &str) -> String {
                     "\"{}",
                     chars[start..i.min(chars.len())].iter().collect::<String>()
                 ));
-                i += 1;
+                if i < chars.len() {
+                    i += 1;
+                }
             } else {
                 let start = i;
                 while i < chars.len()
@@ -570,6 +572,7 @@ fn rule_state(region: &Region, rule: &str) -> String {
     struct P<'a> {
         t: &'a [String],
         i: usize,
+        depth: usize,
         r: &'a Region,
     }
     impl P<'_> {
@@ -607,9 +610,15 @@ fn rule_state(region: &Region, rule: &str) -> String {
             l
         }
         fn not(&mut self) -> &'static str {
+            if self.depth >= 64 {
+                return "INSUFFICIENT_DATA";
+            }
             if self.peek() == Some("NOT") {
                 self.i += 1;
-                return match self.not() {
+                self.depth += 1;
+                let inner = self.not();
+                self.depth -= 1;
+                return match inner {
                     "ALARM" => "OK",
                     "OK" => "ALARM",
                     _ => "INSUFFICIENT_DATA",
@@ -618,26 +627,41 @@ fn rule_state(region: &Region, rule: &str) -> String {
             self.atom()
         }
         fn atom(&mut self) -> &'static str {
+            if self.depth >= 64 {
+                return "INSUFFICIENT_DATA";
+            }
             let Some(t) = self.peek().map(str::to_string) else {
                 return "INSUFFICIENT_DATA";
             };
             self.i += 1;
             match t.as_str() {
                 "(" => {
+                    self.depth += 1;
                     let v = self.or();
-                    self.i += 1;
+                    self.depth -= 1;
+                    if self.peek() == Some(")") {
+                        self.i += 1;
+                    }
                     v
                 }
                 "TRUE" => "ALARM",
                 "FALSE" => "OK",
                 s @ ("ALARM" | "OK" | "INSUFFICIENT_DATA") => {
-                    self.i += 1;
+                    let paren = self.peek() == Some("(");
+                    if paren {
+                        self.i += 1;
+                    }
                     let name = self
                         .peek()
                         .unwrap_or_default()
                         .trim_start_matches('"')
                         .to_string();
-                    self.i += 2;
+                    if self.i < self.t.len() {
+                        self.i += 1;
+                    }
+                    if paren && self.peek() == Some(")") {
+                        self.i += 1;
+                    }
                     let name = name.rsplit(':').next().unwrap_or_default().to_string();
                     let state = self
                         .r
@@ -659,6 +683,7 @@ fn rule_state(region: &Region, rule: &str) -> String {
     P {
         t: &toks,
         i: 0,
+        depth: 0,
         r: region,
     }
     .or()

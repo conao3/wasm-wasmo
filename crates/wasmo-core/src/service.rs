@@ -99,6 +99,8 @@ pub struct Delivery {
     pub dedup_id: Option<String>,
     /// Where the delivery goes when the target does not accept it.
     pub dead_letter: Option<String>,
+    /// Number of prior cross-service hops along this delivery chain.
+    pub hops: usize,
 }
 
 /// A request from one service to another inside the emulator, in the same

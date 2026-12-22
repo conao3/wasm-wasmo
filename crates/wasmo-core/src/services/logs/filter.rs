@@ -2,7 +2,7 @@
 //! JSON patterns (`{ $.a = "x" && $.b > 1 }`), and space-delimited patterns
 //! (`[ip, user, ..., status = 4*, bytes]`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use regex_lite::Regex;
 use serde_json::Value;
@@ -127,9 +127,12 @@ fn operand(t: &str) -> Result<Operand, String> {
         .unwrap_or_else(|_| Operand::Str(t.to_string())))
 }
 
+const MAX_FILTER_DEPTH: usize = 64;
+
 struct Parser {
     toks: Vec<String>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -167,8 +170,14 @@ impl Parser {
 
     fn primary(&mut self, field: Option<&str>) -> Result<Expr, String> {
         if self.peek() == Some("(") {
+            if self.depth >= MAX_FILTER_DEPTH {
+                return Err("filter pattern exceeds maximum nesting depth".to_string());
+            }
             self.pos += 1;
-            let e = self.or(field)?;
+            self.depth += 1;
+            let e = self.or(field);
+            self.depth -= 1;
+            let e = e?;
             if self.next()? != ")" {
                 return Err("expected ) in filter pattern".to_string());
             }
@@ -202,6 +211,7 @@ pub fn parse(pattern: &str) -> Result<Pattern, String> {
         let mut parser = Parser {
             toks: tokens(inner),
             pos: 0,
+            depth: 0,
         };
         let e = parser.or(None)?;
         if parser.pos != parser.toks.len() {
@@ -214,8 +224,8 @@ pub fn parse(pattern: &str) -> Result<Pattern, String> {
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
             .ok_or("unterminated space-delimited filter pattern")?;
-        return inner
-            .split(',')
+        return split_field_specs(inner)
+            .into_iter()
             .map(|f| {
                 let f = f.trim();
                 if f == "..." {
@@ -228,8 +238,19 @@ pub fn parse(pattern: &str) -> Result<Pattern, String> {
                 let toks = tokens(f);
                 let name = toks.first().cloned().ok_or("empty field in pattern")?;
                 let cond = if toks.len() > 1 {
-                    let mut parser = Parser { toks, pos: 0 };
-                    Some(parser.or(Some(&name))?)
+                    let mut parser = Parser {
+                        toks,
+                        pos: 0,
+                        depth: 0,
+                    };
+
+                    let expr = parser.or(Some(&name))?;
+                    if parser.pos != parser.toks.len() {
+                        return Err(
+                            "trailing tokens in space-delimited field condition".to_string()
+                        );
+                    }
+                    Some(expr)
                 } else {
                     None
                 };
@@ -388,33 +409,98 @@ fn split_fields(message: &str) -> Vec<String> {
     out
 }
 
+fn split_field_specs(inner: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut delim = None;
+    let mut escaped = false;
+    let mut parens = 0i32;
+    let mut start = 0;
+    for (i, c) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (delim, c) {
+            (Some(_), '\\') => escaped = true,
+            (Some(d), ch) if ch == d => delim = None,
+            (Some(_), _) => {}
+            (None, '"' | '%') => delim = Some(c),
+            (None, '(') => parens += 1,
+            (None, ')') => parens -= 1,
+            (None, ',') if parens <= 0 => {
+                out.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    out.push(&inner[start..]);
+    out
+}
+
 fn match_fields(pattern: &[Field], values: &[String], out: &mut BTreeMap<String, String>) -> bool {
+    let mut failed = HashSet::new();
+    match_fields_memo(pattern, values, out, &mut failed)
+}
+
+fn match_fields_memo(
+    pattern: &[Field],
+    values: &[String],
+    out: &mut BTreeMap<String, String>,
+    failed: &mut HashSet<(usize, usize)>,
+) -> bool {
+    let state = (pattern.len(), values.len());
+    if failed.contains(&state) {
+        return false;
+    }
     let Some((first, rest)) = pattern.split_first() else {
-        return values.is_empty();
+        let ok = values.is_empty();
+        if !ok {
+            failed.insert(state);
+        }
+        return ok;
     };
     if first.ellipsis {
-        return (0..=values.len()).any(|skip| {
+        for skip in 0..=values.len() {
             let mut trial = out.clone();
-            let ok = match_fields(rest, &values[skip..], &mut trial);
-            if ok {
+            if match_fields_memo(rest, &values[skip..], &mut trial, failed) {
                 *out = trial;
+                return true;
             }
-            ok
-        });
+        }
+        failed.insert(state);
+        return false;
     }
     let Some((value, more)) = values.split_first() else {
+        failed.insert(state);
         return false;
     };
     if let Some(cond) = &first.cond {
         let v = Value::String(value.clone());
         if !eval(cond, &|_| Some(v.clone())) {
+            failed.insert(state);
             return false;
         }
     }
-    if let Some(name) = &first.name {
-        out.insert(name.clone(), value.clone());
+    let prev = first.name.as_ref().and_then(|name| {
+        out.insert(name.clone(), value.clone())
+            .map(|old| (name.clone(), old))
+    });
+    if match_fields_memo(rest, more, out, failed) {
+        return true;
     }
-    match_fields(rest, more, out)
+    if let Some(name) = &first.name {
+        match prev {
+            Some((k, old)) => {
+                out.insert(k, old);
+            }
+            None => {
+                out.remove(name);
+            }
+        }
+    }
+    failed.insert(state);
+    false
 }
 
 impl Pattern {
@@ -526,6 +612,13 @@ mod tests {
             caps.select("$request").as_deref(),
             Some("GET /index.html HTTP/1.0")
         );
+        assert!(m(r#"[msg = "a,b"]"#, r#""a,b""#));
+        assert!(!m(r#"[msg = "a,b"]"#, r#""a,c""#));
+        let many_fields = vec!["x"; 60].join(" ");
+        assert!(!m(
+            "[..., a = 1, ..., b = 2, ..., c = 3, ..., d = 4]",
+            &many_fields
+        ));
     }
 
     #[test]
