@@ -15,7 +15,7 @@ Individual `Makefile` targets:
 
 - `make wasm`: builds `target/wasm32-unknown-unknown/release/wasmo_wasm.wasm` and copies it to `go/wasmo.wasm`, `js/wasmo.wasm`, `jvm/wasmo.wasm`, `dotnet/wasmo.wasm`, `python/src/wasmo/wasmo.wasm`, and `ruby/lib/wasmo/wasmo.wasm`.
 - `make test-rust`: runs `cargo test --workspace` (unit tests, 19 service integration suites, `proptest_parsers`, `conformance`, and `parity`).
-- `make test-go`: runs `make wasm` then `cd go && CGO_ENABLED=0 go test ./...` (run `cd go && go test -race ./...` separately when touching Go concurrency or lifecycle code).
+- `make test-go`: runs `make wasm` then `cd go && CGO_ENABLED=0 go test ./...`. Run `cd go && go test -race ./...` (requires cgo) separately when touching Go concurrency or lifecycle code.
 - `make test-js`: runs `make wasm`, `npm run build`, `npm test` (Node.js `node:test`), and `npm run test:bun` (Bun).
 - `make test-jvm`: runs `make wasm` and `cd jvm && mvn -B -q verify` (compiles `wasmo.wasm` to JVM bytecode via Chicory and runs JUnit 5).
 - `make test-dotnet`: runs `make wasm` and `cd dotnet && dotnet test -c Release`.
@@ -31,8 +31,8 @@ On shared hosts, bound build and test parallelism (`nice -n 10`, `CARGO_BUILD_JO
 
 ## Conformance and Parity Ratchets
 
-- **Botocore protocol conformance** (`crates/wasmo-core/tests/conformance.rs`): replays `vendor/botocore-protocols` across `query`, `ec2`, `json`, `rest-json`, `rest-xml`, and `smithy-rpc-v2-cbor`. Passing IDs live in `crates/wasmo-core/tests/conformance-passing.txt`; known client-only gaps live in `crates/wasmo-core/tests/conformance-gaps.txt`.
-- **AWS service parity** (`crates/wasmo-core/tests/parity.rs`): replays real-AWS fixtures from `vendor/bun-bunsai`. Passing IDs live in `crates/wasmo-core/tests/parity-passing.txt`; known mock limitations live in `crates/wasmo-core/tests/parity-gaps.txt`.
+- **Botocore protocol conformance** (`crates/wasmo-core/tests/conformance.rs`): replays `vendor/botocore-protocol-tests` across `query`, `ec2`, `json`, `rest-json`, `rest-xml`, and `smithy-rpc-v2-cbor`. Passing IDs live in `crates/wasmo-core/tests/conformance-passing.txt`; known client-only gaps live in `crates/wasmo-core/tests/conformance-gaps.txt`.
+- **AWS service parity** (`crates/wasmo-core/tests/parity.rs`): replays real-AWS fixtures from `vendor/parity-fixtures`. Passing IDs live in `crates/wasmo-core/tests/parity-passing.txt`; known mock limitations live in `crates/wasmo-core/tests/parity-gaps.txt`.
 
 Both test suites enforce **bidirectional `assert!` ratchets**:
 1. Zero regressions: every ID in `*-passing.txt` must continue to pass, and no unrecorded non-gap test may fail.
