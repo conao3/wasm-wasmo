@@ -66,4 +66,14 @@ public class MockTest
         }
         Assert.IsType<ObjectDisposedException>(error);
     }
+
+    [Fact]
+    public void RejectsNullFunctionRegistration()
+    {
+        using var mock = WasmoMock.Create();
+        Assert.Throws<ArgumentNullException>(() => mock.RegisterFunction(null!, (_, _) => "{}"));
+        Assert.Throws<ArgumentNullException>(() => mock.RegisterFunction("fn", (Func<string, FunctionContext, string?>)null!));
+        Assert.Throws<ArgumentNullException>(() => mock.RegisterFunction(null!, (_, _) => Task.FromResult<string?>("{}")));
+        Assert.Throws<ArgumentNullException>(() => mock.RegisterFunction("fn", (Func<string, FunctionContext, Task<string?>>)null!));
+    }
 }

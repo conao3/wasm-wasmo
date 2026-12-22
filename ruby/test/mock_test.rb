@@ -4,6 +4,7 @@ require_relative "test_helper"
 require "aws-sdk-s3"
 require "aws-sdk-sqs"
 require "aws-sdk-sts"
+require "tmpdir"
 
 class MockTest < Minitest::Test
   def test_mocks_are_isolated
@@ -74,5 +75,28 @@ class MockTest < Minitest::Test
     assert_equal "200", count
   ensure
     aws&.close
+  end
+
+  def test_corrupted_and_readonly_cwasm_cache_recover_cleanly
+    engine = Wasmtime::Engine.new
+    bytes = File.binread(Wasmo::Runtime::WASM_PATH)
+
+    Dir.mktmpdir do |dir|
+      path = Wasmo::Runtime.send(:cache_path, engine, bytes, dir)
+      File.binwrite(path, "not-a-valid-cwasm")
+      mod = Wasmo::Runtime.compile(engine, cache_dir: dir)
+      assert_instance_of Wasmtime::Module, mod
+      refute_equal "not-a-valid-cwasm", File.binread(path)
+    end
+
+    Dir.mktmpdir do |ro_dir|
+      File.chmod(0o500, ro_dir)
+      begin
+        mod = Wasmo::Runtime.compile(engine, cache_dir: File.join(ro_dir, "readonly"))
+        assert_instance_of Wasmtime::Module, mod
+      ensure
+        File.chmod(0o700, ro_dir)
+      end
+    end
   end
 end

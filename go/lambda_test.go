@@ -25,6 +25,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sns"
 	"github.com/aws/aws-sdk-go-v2/service/sqs"
 	sqstypes "github.com/aws/aws-sdk-go-v2/service/sqs/types"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 	wasmo "github.com/conao3/wasm-wasmo/go"
 )
 
@@ -695,5 +696,174 @@ func TestLambdaLogsSubscription(t *testing.T) {
 	gunzipJSON(t, e.Awslogs.Data, &payload)
 	if payload.LogGroup != "/svc/api" || len(payload.LogEvents) != 1 || payload.LogEvents[0].Message != "ERROR broken" {
 		t.Fatalf("payload = %+v", payload)
+	}
+}
+
+func TestLambdaConcurrentCallbacksNoCrossTalk(t *testing.T) {
+	ctx := context.Background()
+	m := newMock(t)
+	lc := lambda.NewFromConfig(m.Config())
+	sc := sts.NewFromConfig(m.Config())
+	qc := sqs.NewFromConfig(m.Config())
+	auditURL, _ := queueWithArn(t, qc, "concurrent-audit", nil)
+	createFunction(t, lc, "correlate", nil)
+	m.RegisterFunction("correlate", func(hctx context.Context, event json.RawMessage) (json.RawMessage, error) {
+		var in struct {
+			ID int `json:"id"`
+		}
+		if err := json.Unmarshal(event, &in); err != nil {
+			return nil, err
+		}
+		ident, err := sc.GetCallerIdentity(hctx, &sts.GetCallerIdentityInput{})
+		if err != nil {
+			return nil, err
+		}
+		if in.ID%3 == 0 {
+			if _, err := qc.SendMessage(hctx, &sqs.SendMessageInput{
+				QueueUrl:    aws.String(auditURL),
+				MessageBody: aws.String(string(event)),
+			}); err != nil {
+				return nil, err
+			}
+		}
+		return json.Marshal(map[string]any{
+			"id":      in.ID,
+			"account": aws.ToString(ident.Account),
+		})
+	})
+
+	const workers = 8
+	const perWorker = 8
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*perWorker)
+	for w := range workers {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := range perWorker {
+				want := w*100 + i
+				raw, _ := json.Marshal(map[string]int{"id": want})
+				out, err := lc.Invoke(ctx, &lambda.InvokeInput{
+					FunctionName: aws.String("correlate"),
+					Payload:      raw,
+				})
+				if err != nil {
+					errs <- err
+					return
+				}
+				var got struct {
+					ID      int    `json:"id"`
+					Account string `json:"account"`
+				}
+				if err := json.Unmarshal(out.Payload, &got); err != nil {
+					errs <- err
+					return
+				}
+				if got.ID != want || got.Account != "000000000000" {
+					errs <- errors.New("cross-talk mismatch in concurrent invoke response")
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
+func TestLambdaHandlerPanicDoesNotWedgeInvokeOrESM(t *testing.T) {
+	ctx := context.Background()
+	m := newMock(t)
+	lc := lambda.NewFromConfig(m.Config())
+	qc := sqs.NewFromConfig(m.Config())
+	url, arn := queueWithArn(t, qc, "panic-jobs", map[string]string{"VisibilityTimeout": "60"})
+	createFunction(t, lc, "fragile", nil)
+
+	var mu sync.Mutex
+	var delivered []string
+	m.RegisterFunction("fragile", func(_ context.Context, event json.RawMessage) (json.RawMessage, error) {
+		var sqsEv sqsLambdaEvent
+		if json.Unmarshal(event, &sqsEv) == nil && len(sqsEv.Records) > 0 {
+			for _, r := range sqsEv.Records {
+				if r.Body == "assert-fail" {
+					panic("assertion failed on sqs record")
+				}
+				mu.Lock()
+				delivered = append(delivered, r.Body)
+				mu.Unlock()
+			}
+			return json.RawMessage(`{}`), nil
+		}
+		if strings.Contains(string(event), "assert-fail") {
+			panic("assertion failed on direct invoke")
+		}
+		return json.RawMessage(`{"status":"recovered"}`), nil
+	})
+
+	bad, err := lc.Invoke(ctx, &lambda.InvokeInput{
+		FunctionName: aws.String("fragile"),
+		Payload:      []byte(`{"mode":"assert-fail"}`),
+	})
+	if err != nil || aws.ToString(bad.FunctionError) != "Unhandled" {
+		t.Fatalf("panicking invoke: out=%+v err=%v", bad, err)
+	}
+	good, err := lc.Invoke(ctx, &lambda.InvokeInput{
+		FunctionName: aws.String("fragile"),
+		Payload:      []byte(`{"mode":"ok"}`),
+	})
+	if err != nil || good.FunctionError != nil || string(good.Payload) != `{"status":"recovered"}` {
+		t.Fatalf("post-panic invoke: out=%+v err=%v", good, err)
+	}
+
+	if _, err := lc.CreateEventSourceMapping(ctx, &lambda.CreateEventSourceMappingInput{
+		FunctionName:   aws.String("fragile"),
+		EventSourceArn: aws.String(arn),
+		BatchSize:      aws.Int32(1),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := qc.SendMessage(ctx, &sqs.SendMessageInput{
+		QueueUrl:    aws.String(url),
+		MessageBody: aws.String("assert-fail"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := qc.SendMessage(ctx, &sqs.SendMessageInput{
+		QueueUrl:    aws.String(url),
+		MessageBody: aws.String("after-panic"),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !slices.Equal(delivered, []string{"after-panic"}) {
+		t.Fatalf("ESM wedged after handler panic; delivered = %v", delivered)
+	}
+}
+
+func TestLambdaCloseDuringHandlerExecution(t *testing.T) {
+	ctx := context.Background()
+	m, err := wasmo.New(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close(ctx) })
+
+	cfg := m.Config()
+	cfg.RetryMaxAttempts = 1
+	lc := lambda.NewFromConfig(cfg)
+	createFunction(t, lc, "closer", nil)
+	m.RegisterFunction("closer", func(hctx context.Context, _ json.RawMessage) (json.RawMessage, error) {
+		if err := m.Close(hctx); err != nil {
+			return nil, err
+		}
+		return json.RawMessage(`"done"`), nil
+	})
+
+	_, err = lc.Invoke(ctx, &lambda.InvokeInput{FunctionName: aws.String("closer")})
+	if err == nil || !strings.Contains(err.Error(), "closed") {
+		t.Fatalf("expected closed error when mock closes mid-handler, got: %v", err)
 	}
 }

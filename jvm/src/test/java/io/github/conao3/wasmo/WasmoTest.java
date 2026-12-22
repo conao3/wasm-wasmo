@@ -96,4 +96,16 @@ class WasmoTest {
         mock.close();
         assertThrows(Exception.class, sts::getCallerIdentity);
     }
+
+    @Test
+    void rejectsNullFunctionRegistrationAndMalformedJsonUnicodeEscapes() {
+        try (var mock = Wasmo.create()) {
+            assertThrows(
+                    NullPointerException.class, () -> mock.registerFunction(null, (e, c) -> "{}"));
+            assertThrows(NullPointerException.class, () -> mock.registerFunction("fn", null));
+        }
+        assertThrows(IllegalStateException.class, () -> Json.parseObject("{\"a\":\"\\u12\"}"));
+        assertThrows(IllegalStateException.class, () -> Json.parseObject("{\"a\":\"\\u12zz\"}"));
+        assertThrows(IllegalStateException.class, () -> Json.parseObject("{\"a\":\"\\"));
+    }
 }

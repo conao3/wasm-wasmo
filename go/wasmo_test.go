@@ -53,6 +53,36 @@ func TestGetCallerIdentity(t *testing.T) {
 	}
 }
 
+func TestConcurrentDoAndClose(t *testing.T) {
+	ctx := context.Background()
+	m, err := wasmo.New(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := m.Config()
+	cfg.RetryMaxAttempts = 1
+	client := sts.NewFromConfig(cfg)
+
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 20 {
+				_, _ = client.GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+			}
+		}()
+	}
+	for range 3 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = m.Close(ctx)
+		}()
+	}
+	wg.Wait()
+}
+
 func TestParallelMocks(t *testing.T) {
 	var wg sync.WaitGroup
 	for range 8 {
