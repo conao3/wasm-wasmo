@@ -49,10 +49,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
         adapter: [go, js, jvm, dotnet, python, ruby]
-    runs-on: ${{ matrix.os }}
-    name: ${{ matrix.adapter }} (${{ matrix.os }}, oldest runtime)
+    runs-on: ubuntu-latest
+    name: ${{ matrix.adapter }} (ubuntu-latest, oldest runtime)
     env:
       WASMO_WASM: ${{ github.workspace }}/wasmo.wasm
     steps:

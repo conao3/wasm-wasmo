@@ -1,0 +1,110 @@
+name: CI (macOS)
+
+on:
+  schedule:
+    - cron: '0 18 * * 0'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-wasm:
+    name: Build wasm artifact
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: cachix/install-nix-action@v32.1.1
+      - uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/go/pkg/mod
+            ~/.npm
+            ~/.m2/repository
+            ~/.nuget/packages
+            ruby/vendor/bundle
+            target
+          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock', 'go/go.sum', 'js/package-lock.json', 'jvm/pom.xml', 'dotnet/**/*.csproj', 'ruby/Gemfile.lock', 'ruby/wasmo.gemspec', 'flake.lock') }}
+      - run: nix develop --command make wasm
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: wasmo-wasm
+          path: target/wasm32-unknown-unknown/release/wasmo_wasm.wasm
+          if-no-files-found: error
+
+  adapter:
+    needs: build-wasm
+    strategy:
+      fail-fast: false
+      matrix:
+        adapter: [go, js, jvm, dotnet, python, ruby]
+    runs-on: macos-latest
+    name: ${{ matrix.adapter }} (macos-latest, oldest runtime)
+    env:
+      WASMO_WASM: ${{ github.workspace }}/wasmo.wasm
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: wasmo-wasm
+      - run: mv wasmo_wasm.wasm wasmo.wasm
+
+      - if: matrix.adapter == 'go'
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go/go.mod
+          cache-dependency-path: go/go.sum
+      - if: matrix.adapter == 'go'
+        run: make test-go
+
+      - if: matrix.adapter == 'js'
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: js/package-lock.json
+      - if: matrix.adapter == 'js'
+        uses: oven-sh/setup-bun@v2.2.0
+      - if: matrix.adapter == 'js'
+        run: make test-js
+
+      - if: matrix.adapter == 'jvm'
+        uses: actions/setup-java@v6.3.0
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: maven
+          cache-dependency-path: jvm/pom.xml
+      - if: matrix.adapter == 'jvm'
+        run: make test-jvm
+
+      - if: matrix.adapter == 'dotnet'
+        uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: 8.0.x
+      - if: matrix.adapter == 'dotnet'
+        run: make test-dotnet
+
+      - if: matrix.adapter == 'python'
+        uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.10"
+      - if: matrix.adapter == 'python'
+        run: |
+          make wasm
+          python -m pip install ./python pytest
+          make test-python
+
+      - if: matrix.adapter == 'ruby'
+        uses: ruby/setup-ruby@v1.349.0
+        with:
+          working-directory: ruby
+          ruby-version: "3.3"
+      - if: matrix.adapter == 'ruby'
+        run: make test-ruby
