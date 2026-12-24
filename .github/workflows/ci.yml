@@ -27,6 +27,7 @@ jobs:
             ruby/vendor/bundle
             target
           key: ${{ runner.os }}-${{ hashFiles('Cargo.lock', 'go/go.sum', 'js/package-lock.json', 'jvm/pom.xml', 'dotnet/**/*.csproj', 'ruby/Gemfile.lock', 'ruby/wasmo.gemspec', 'flake.lock') }}
+      - run: bash scripts/check-actions.sh --strict
       - run: nix develop --command make lint
       - run: nix develop --command make audit
       - run: nix develop --command make test
@@ -76,7 +77,9 @@ jobs:
           go-version-file: go/go.mod
           cache-dependency-path: go/go.sum
       - if: matrix.adapter == 'go'
-        run: make test-go
+        run: |
+          make test-go
+          cd go && go test -race ./...
 
       - if: matrix.adapter == 'js'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
