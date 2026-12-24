@@ -23,8 +23,20 @@ def _module() -> tuple[wasmtime.Engine, wasmtime.Module]:
         return _compiled
 
 
-def _now_ms() -> float:
-    return time.time() * 1000
+class Clock:
+    """The wall clock plus an offset, in epoch seconds."""
+
+    def __init__(self) -> None:
+        self._offset = 0.0
+
+    def advance(self, seconds: float) -> None:
+        self._offset += seconds
+
+    def set(self, epoch: float) -> None:
+        self._offset = epoch - time.time()
+
+    def now_ms(self) -> float:
+        return (time.time() + self._offset) * 1000
 
 
 def _random_fill(caller: wasmtime.Caller, ptr: int, length: int) -> None:
@@ -41,14 +53,14 @@ def _read(caller: wasmtime.Caller, ptr: int, length: int) -> bytes:
 
 
 class Instance:
-    def __init__(self) -> None:
+    def __init__(self, clock: Clock) -> None:
         engine, module = _module()
         self._store = wasmtime.Store(engine)
         self._pending: list[tuple[bytes, bytes]] | None = None
         self._poisoned: BaseException | None = None
         linker = wasmtime.Linker(engine)
         linker.define_func(
-            "wasmo", "now_ms", wasmtime.FuncType([], [wasmtime.ValType.f64()]), _now_ms
+            "wasmo", "now_ms", wasmtime.FuncType([], [wasmtime.ValType.f64()]), clock.now_ms
         )
         linker.define_func(
             "wasmo",

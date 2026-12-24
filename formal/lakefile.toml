@@ -1,0 +1,5 @@
+name = "wasmo-formal"
+defaultTargets = ["Wasmo"]
+
+[[lean_lib]]
+name = "Wasmo"

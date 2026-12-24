@@ -65,6 +65,10 @@ aws.close()
 
 `aws.fetch(url, method="GET", headers=None, body=b"")` sends a raw HTTP request to the mock and returns a `Response(status, headers, body)`, for example to fetch a presigned URL.
 
+`aws.advance(delta)` (a `timedelta` or seconds) and `aws.set_time(time)` (a `datetime` or epoch seconds) move the mock's clock, so visibility timeouts, TTLs, and schedules pass without waiting. The clock keeps ticking from there, and `aws.reset()` returns it to the wall clock.
+
+A 12-digit `aws_access_key_id`, such as `111122223333`, selects that account. Any other key uses `000000000000`.
+
 S3 works with virtual-hosted (`<bucket>.wasmo.local`, the default) and path-style addressing, `GetObject` returns a botocore `StreamingBody`, and `boto3.s3.transfer` multipart uploads and ranged downloads work as against AWS. Clients created with an `https://` endpoint send `aws-chunked` bodies with trailing checksums, which wasmo decodes.
 
 A `Mock` is safe to use from several threads; calls into one instance are serialized.

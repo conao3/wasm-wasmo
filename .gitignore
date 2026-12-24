@@ -1,5 +1,6 @@
 /target/
 /result
+/formal/.lake/
 /go/wasmo.wasm
 /jvm/wasmo.wasm
 /jvm/target/
@@ -8,6 +9,7 @@
 /dotnet/*/*/obj/
 /dotnet/TestResults/
 /python/src/wasmo/wasmo.wasm
+/python/.venv/
 __pycache__/
 .pytest_cache/
 .ruff_cache/

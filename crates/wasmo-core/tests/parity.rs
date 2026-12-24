@@ -23,8 +23,9 @@ use wasmo_core::codec::xml_value::{read_structure, write_structure_members};
 use wasmo_core::codec::{cbor, json};
 use wasmo_core::env::FixedEnv;
 use wasmo_core::model::{MemberRef, Operation, Registry, Shape};
+use wasmo_core::protocol::Protocol;
+use wasmo_core::registry::Services;
 use wasmo_core::service::ServiceModel;
-use wasmo_core::services;
 use wasmo_core::wire::{Request, RequestMeta, Response};
 use wasmo_core::xml::{self, Element};
 
@@ -66,8 +67,8 @@ impl Client {
         &self.model.registry
     }
 
-    fn protocol(&self) -> &str {
-        &self.model.metadata.protocol
+    fn protocol(&self) -> Protocol {
+        self.model.metadata.protocol
     }
 
     fn request(&self, op: &Operation, input: &Value) -> Request {
@@ -87,7 +88,7 @@ impl Client {
             ),
         ];
         let (method, path_and_query, body) = match self.protocol() {
-            "smithy-rpc-v2-cbor" => {
+            Protocol::RpcV2Cbor => {
                 let meta = &self.model.metadata;
                 headers.push(("smithy-protocol".to_string(), "rpc-v2-cbor".to_string()));
                 headers.push(("accept".to_string(), "application/cbor".to_string()));
@@ -108,7 +109,7 @@ impl Client {
                     body,
                 )
             }
-            "json" => {
+            Protocol::Json => {
                 let meta = &self.model.metadata;
                 headers.push((
                     "content-type".to_string(),
@@ -132,7 +133,7 @@ impl Client {
                     json::serialize_output(reg, &input, shape),
                 )
             }
-            "query" => {
+            Protocol::Query => {
                 headers.push((
                     "content-type".to_string(),
                     "application/x-www-form-urlencoded; charset=utf-8".to_string(),
@@ -154,11 +155,11 @@ impl Client {
                     .join("&");
                 ("POST".to_string(), "/".to_string(), body.into_bytes())
             }
-            "rest-xml" | "rest-json" => {
+            Protocol::RestXml | Protocol::RestJson => {
                 let (path, body) = self.rest_request(op, &input, &mut headers);
                 (op.http.method.clone(), path, body)
             }
-            other => panic!("protocol {other} has no client serializer"),
+            other => panic!("protocol {other:?} has no client serializer"),
         };
         headers.push(("content-length".to_string(), body.len().to_string()));
         Request::from_meta(
@@ -284,7 +285,7 @@ impl Client {
                 body = match ms.kind.as_str() {
                     "blob" => STANDARD.decode(v.as_str().unwrap_or_default()).unwrap(),
                     "string" => v.as_str().unwrap_or_default().as_bytes().to_vec(),
-                    _ if self.protocol() == "rest-json" => {
+                    _ if self.protocol() == Protocol::RestJson => {
                         headers.push(("content-type".to_string(), "application/json".to_string()));
                         serde_json::to_vec(&json::to_wire(reg, v, ms, Some(member))).unwrap()
                     }
@@ -307,7 +308,7 @@ impl Client {
                     }
                 };
             }
-        } else if self.protocol() == "rest-json" {
+        } else if self.protocol() == Protocol::RestJson {
             let members: Map<String, Value> = obj
                 .iter()
                 .filter(|(k, v)| {
@@ -352,19 +353,19 @@ impl Client {
         };
         let shape = reg.shape(&output.shape);
         match self.protocol() {
-            "smithy-rpc-v2-cbor" => Ok(cbor::from_wire(
+            Protocol::RpcV2Cbor => Ok(cbor::from_wire(
                 reg,
                 &cbor::decode(&res.body).unwrap(),
                 shape,
                 cbor::Epoch::Seconds,
             )),
-            "json" => Ok(json::from_wire(
+            Protocol::Json => Ok(json::from_wire(
                 reg,
                 &json::parse_body(&res.body).unwrap(),
                 shape,
                 None,
             )),
-            "query" => {
+            Protocol::Query => {
                 let doc = xml::parse(&res.body).unwrap();
                 let result = match &output.result_wrapper {
                     Some(w) => doc.child(w).cloned().unwrap_or_default(),
@@ -372,8 +373,8 @@ impl Client {
                 };
                 Ok(read_structure(reg, &result, shape, "iso8601"))
             }
-            "rest-xml" | "rest-json" => Ok(self.rest_output(shape, res)),
-            other => panic!("protocol {other} has no client deserializer"),
+            Protocol::RestXml | Protocol::RestJson => Ok(self.rest_output(shape, res)),
+            other => panic!("protocol {other:?} has no client deserializer"),
         }
     }
 
@@ -425,7 +426,7 @@ impl Client {
                     );
                 }
                 _ if res.body.iter().all(u8::is_ascii_whitespace) => {}
-                _ if self.protocol() == "rest-json" => {
+                _ if self.protocol() == Protocol::RestJson => {
                     let doc = json::parse_body(&res.body).unwrap();
                     out.insert(
                         payload.clone(),
@@ -438,7 +439,7 @@ impl Client {
                 }
             }
         } else if !res.body.iter().all(u8::is_ascii_whitespace) {
-            let body = if self.protocol() == "rest-json" {
+            let body = if self.protocol() == Protocol::RestJson {
                 json::from_wire(reg, &json::parse_body(&res.body).unwrap(), shape, None)
             } else {
                 read_structure(reg, &xml::parse(&res.body).unwrap(), shape, "iso8601")
@@ -456,7 +457,7 @@ impl Client {
 
     fn error_name(&self, res: &Response) -> String {
         match self.protocol() {
-            "smithy-rpc-v2-cbor" => {
+            Protocol::RpcV2Cbor => {
                 let body = cbor::decode(&res.body).map(|c| match c {
                     cbor::Cbor::Map(entries) => entries
                         .into_iter()
@@ -472,7 +473,7 @@ impl Client {
                     .map_or(code.as_str(), |(_, c)| c)
                     .to_string()
             }
-            "json" | "rest-json" => {
+            Protocol::Json | Protocol::RestJson => {
                 let body = json::parse_body(&res.body).unwrap_or_default();
                 let code = body
                     .get("__type")
@@ -946,7 +947,7 @@ fn parity_fixtures() {
     let mut paths = Vec::new();
     collect(&dir, &mut paths);
     paths.sort();
-    let clients: Vec<Client> = services::all()
+    let clients: Vec<Client> = Services::default()
         .iter()
         .map(|s| Client::new(s.signing_name(), s.model()))
         .collect();

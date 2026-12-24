@@ -436,6 +436,10 @@ impl Kms {
 }
 
 impl Service for Kms {
+    fn name(&self) -> &'static str {
+        "kms"
+    }
+
     fn signing_name(&self) -> &'static str {
         "kms"
     }

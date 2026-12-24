@@ -14,6 +14,7 @@
 <p align="center">
   <a href="#install">Install</a> |
   <a href="#how-it-works">How it works</a> |
+  <a href="#reset-clock-and-accounts">Reset, clock, accounts</a> |
   <a href="#lambda">Lambda</a> |
   <a href="#step-functions">Step Functions</a> |
   <a href="#api-gateway">API Gateway</a> |
@@ -22,11 +23,42 @@
 
 # wasmo
 
-wasmo is an AWS mock that keeps state and lives **inside your test process**. It plugs into the HTTP layer of your AWS SDK, and a single WebAssembly module answers the requests with the same behavior in Go, JavaScript, the JVM, .NET, Python, and Ruby.
+Tests that touch AWS usually need a container, a free port, a health check before the first test, and a way to keep parallel tests out of each other's tables. wasmo replaces all of that with a dev dependency:
 
-You don't need Docker, open ports, or a sidecar process. Write a value to DynamoDB and the next `GetItem` returns it; put an object in S3 and `ListObjects` shows it. Each `Mock` owns an isolated WebAssembly instance, so parallel tests don't share state.
+```sh
+npm install --save-dev @conao3/wasmo   # or go get, pip, gem, dotnet add package, Maven: see Install
+```
 
-The name `wasmo` combines `wasm` and `mock`.
+**Before:** an emulator next to your tests.
+
+```yaml
+# docker-compose.yml, started and awaited before every test run
+services:
+  aws:
+    image: localstack/localstack
+    ports: ["4566:4566"]
+```
+
+```ts
+const ddb = new DynamoDBClient({
+  endpoint: "http://localhost:4566",
+  region: "us-east-1",
+  credentials: { accessKeyId: "test", secretAccessKey: "test" },
+});
+// every test shares this server, so each one cleans up its own tables
+```
+
+**After:** the emulator is inside your test process.
+
+```ts
+const aws = mockAws();
+const ddb = new DynamoDBClient(aws.clientConfig);
+// this mock has its own state: run tests in parallel, or call aws.reset()
+```
+
+wasmo is an AWS mock that keeps state. It plugs into the HTTP layer of your AWS SDK, and a single WebAssembly module answers the requests with the same behavior in Go, JavaScript, the JVM, .NET, Python, and Ruby. Write a value to DynamoDB and the next `GetItem` returns it; put an object in S3 and `ListObjects` shows it. The name combines `wasm` and `mock`.
+
+The same in Go, Java, and C#:
 
 ```go
 m, _ := wasmo.New(ctx)
@@ -121,7 +153,7 @@ Service behaviour runs against the parity fixtures of [bun-bunsai](https://githu
 | Go | `github.com/conao3/wasm-wasmo/go` | `go get github.com/conao3/wasm-wasmo/go` |
 | JavaScript / TypeScript | [`@conao3/wasmo`](https://www.npmjs.com/package/@conao3/wasmo) | `npm install --save-dev @conao3/wasmo` |
 | JVM | [`io.github.conao3:wasmo`](https://central.sonatype.com/artifact/io.github.conao3/wasmo) | Maven `<dependency><groupId>io.github.conao3</groupId><artifactId>wasmo</artifactId><version>0.1.3</version><scope>test</scope></dependency>` |
-| .NET | [`Wasmo`](https://www.nuget.org/packages/Wasmo) | `dotnet add package Wasmo` |
+| .NET | [`Wasmo`](https://www.nuget.org/packages/Wasmo) (PascalCase, as .NET package IDs are) | `dotnet add package Wasmo` |
 | Python | [`wasmo`](https://pypi.org/project/wasmo/) | `pip install wasmo` |
 | Ruby | [`wasmo`](https://rubygems.org/gems/wasmo) | `gem install wasmo` |
 
@@ -142,7 +174,7 @@ The module needs no WASI. It imports 3 host functions and exports 4:
 
 | | Signature | Contract |
 | --- | --- | --- |
-| import | `wasmo.now_ms() -> f64` | Wall-clock time in milliseconds |
+| import | `wasmo.now_ms() -> f64` | Epoch time in milliseconds: the wall clock plus the offset the adapter keeps for `advance` and `setTime` |
 | import | `wasmo.random_fill(ptr, len)` | Fill the range with random bytes |
 | import | `wasmo.invoke(meta_ptr, meta_len, payload_ptr, payload_len)` | A Lambda invocation starts. The host copies both buffers (they stay owned by the module) and queues the invocation; it doesn't call back into the module here |
 | export | `wasmo_alloc(len) -> ptr`, `wasmo_free(ptr, len)` | Buffers passed in either direction |
@@ -151,13 +183,37 @@ The module needs no WASI. It imports 3 host functions and exports 4:
 
 A request is a JSON meta (`{method, url, headers}`) plus raw body bytes. A response frame is a big-endian `u32` meta length, the meta JSON, then the body. The meta is `{status, headers}`, or `{"await": "<token>"}` when the response depends on an invocation that is still queued: a synchronous Invoke, or a `StartSyncExecution`, `TestInvokeMethod`, or `execute-api` request whose state machine, integration, or authorizer reaches a Lambda handler.
 
-The invocation meta is a JSON object with `id`, `functionName`, `functionVersion`, `invokedFunctionArn`, `memoryLimitInMB`, `timeoutSeconds`, `deadlineMs`, `awsRequestId`, `logGroupName`, `logStreamName`, `invocationType`, `environment` (the function's variables plus `AWS_REGION`, `AWS_LAMBDA_FUNCTION_NAME`, and the other variables Lambda sets), `account`, `region`, and `clientContext` when the caller sent one; the payload is the event JSON. The completion meta is `{id, registered, error, log}`: `registered: false` when no handler is bound to the function name (the invocation fails with `Runtime.HandlerNotFound`), `error: {type, message, stackTrace}` when the handler failed (the payload is then ignored and the function error is `{"errorMessage", "errorType", "stackTrace"}`), and `log` for the lines the handler wrote; the completion payload is the handler's JSON response.
+The invocation meta is a JSON object with `id`, `functionName`, `functionVersion`, `invokedFunctionArn`, `memoryLimitInMB`, `timeoutSeconds`, `deadlineMs`, `awsRequestId`, `logGroupName`, `logStreamName`, `invocationType`, `environment` (the function's variables plus `AWS_REGION`, `AWS_LAMBDA_FUNCTION_NAME`, and the other variables Lambda sets), `account`, `region`, and `clientContext` when the caller sent one (`deadlineMs` is on the mock's clock, so the adapters count `timeoutSeconds` from the start of the handler on the wall clock instead); the payload is the event JSON. The completion meta is `{id, registered, error, log}`: `registered: false` when no handler is bound to the function name (the invocation fails with `Runtime.HandlerNotFound`), `error: {type, message, stackTrace}` when the handler failed (the payload is then ignored and the function error is `{"errorMessage", "errorType", "stackTrace"}`), and `log` for the lines the handler wrote; the completion payload is the handler's JSON response.
 
 wasmo extracts the target service and region from the SigV4 `Authorization` header (or presigned query parameters), host header, and `X-Amz-Target`, and intentionally does not verify cryptographic SigV4 signatures because all traffic stays inside your test process rather than crossing a network boundary.
 
 The completion meta also supports optional `"await"` and `"cancelAwait"` tokens so concurrent requests waiting on different Lambda callbacks correlate strictly with their own settlement and release orphaned waiters if an adapter aborts early.
 
 After `wasmo_handle` returns, an adapter runs the queued invocations in order, outside its per-mock lock, and passes each result to `wasmo_complete`, which may queue more invocations (destinations, event source batches, retries); it repeats until the queue is empty and the frame no longer awaits. Handlers can therefore send requests to the same mock, and async handlers (JavaScript, .NET) are awaited between the 2 calls.
+
+## Reset, clock, and accounts
+
+Every adapter has the same 3 controls:
+
+| Language | Drop all state | Move the clock | Set the clock |
+| --- | --- | --- | --- |
+| Go | `m.Reset(ctx)` | `m.Advance(time.Hour)` | `m.SetTime(t)` |
+| JavaScript | `aws.reset()` | `aws.advance(3_600_000)` (milliseconds) | `aws.setTime(date)` or epoch milliseconds |
+| JVM | `mock.reset()` | `mock.advance(Duration.ofHours(1))` | `mock.setTime(instant)` |
+| .NET | `mock.Reset()` | `mock.Advance(TimeSpan.FromHours(1))` | `mock.SetTime(dateTimeOffset)` |
+| Python | `aws.reset()` | `aws.advance(timedelta(hours=1))` or seconds | `aws.set_time(datetime)` or epoch seconds |
+| Ruby | `aws.reset` | `aws.advance(3600)` (seconds) | `aws.set_time(time)` or epoch seconds |
+
+A reset replaces the WebAssembly instance, so it also recovers a mock whose module trapped. SDK clients and registered Lambda handlers keep working against the empty state, and the clock returns to the wall clock. A request that is still running a handler fails with a `reset during invocation` error. All 3 controls fail on a closed mock.
+
+The clock keeps ticking after `advance` and `setTime`. Visibility timeouts, TTLs, schedules, and timestamps follow it: send a message, receive it, advance by 31 seconds, and the next receive returns it again. The remaining time a Lambda handler sees runs on the wall clock. Time that a handler advances counts toward its function's timeout.
+
+The access key ID selects the account, as in LocalStack: a 12-digit access key ID such as `111122223333` is the account ID, and any other value, like the default `test`, uses `000000000000`. Temporary credentials from `AssumeRole` act in the role's account. State is separate per account and region.
+
+```ts
+const other = { ...aws.clientConfig, credentials: { accessKeyId: "111122223333", secretAccessKey: "test" } };
+await new STSClient(other).send(new GetCallerIdentityCommand({})); // Account: "111122223333"
+```
 
 ## Lambda
 
@@ -235,8 +291,8 @@ REST APIs (API Gateway) and HTTP APIs (API Gateway v2) answer requests to their 
 | Language | Raw request |
 | --- | --- |
 | Go | `req, _ := http.NewRequest("GET", url, nil)`, then `m.Do(req)` |
-| JavaScript | `aws.clientConfig.requestHandler.handle({ protocol: "https:", hostname, path, method: "GET", headers: { host: hostname }, query: {} })` returns `{ response }` with `statusCode`, `headers`, and a `body` stream |
-| JVM | `mock.prepareRequest(HttpExecuteRequest.builder().request(SdkHttpFullRequest.builder().uri(URI.create(url)).method(SdkHttpMethod.GET).build()).build()).call()` |
+| JavaScript | `aws.fetch(url, init)` takes the arguments of the global `fetch` and returns a `Response` |
+| JVM | `mock.request("GET", url)` or `mock.request(method, url, headers, body)` returns `status()`, `headers()`, `body()`, and `bodyAsString()` |
 | .NET | `new HttpClient(mock.Handler, disposeHandler: false).GetAsync(url)` |
 | Python | `aws.fetch(url, method="GET", headers=..., body=...)` returns `status`, `headers`, and `body` |
 | Ruby | `aws.request("GET", url, headers, body)` returns `status`, header pairs, and `body` |
@@ -510,6 +566,7 @@ wasmtime-rb publishes precompiled native gems for Ruby 3.3+ on x86_64/aarch64 Li
 | `jvm/` | Java/Kotlin adapter (`io.github.conao3:wasmo`) built on Chicory, compiled to JVM bytecode at build time |
 | `dotnet/` | .NET adapter (NuGet `Wasmo`) for the AWS SDK for .NET v4, built on wasmtime-dotnet |
 | `ruby/` | Ruby adapter (gem `wasmo`) for the AWS SDK for Ruby v3, built on wasmtime-rb |
+| `formal/` | Lean 4 proofs of the pagination, time, CIDR, and await-token rules (see `formal/README.md`) |
 | `vendor/` | Vendored upstream test data (see `vendor/PROVENANCE.md`) |
 
 ## Development
@@ -519,8 +576,12 @@ Tools come from the Nix dev shell.
 ```sh
 nix develop
 make test   # cargo test + build wasm + go test + node --test + bun test + mvn verify + dotnet test + pytest + rake test
-make lint   # VERSION check, actionlint, shellcheck, rustfmt, clippy, gofmt, go vet, tsc, prettier, google-java-format, javac -Xlint, dotnet format, dotnet build (warnings as errors), ruff, rubocop
+make lint   # VERSION check, actionlint, pinned actions, shellcheck, rustfmt, clippy, cargo-deny, gofmt, go vet, tsc, prettier, google-java-format, javac -Xlint, dotnet format, dotnet build (warnings as errors), ruff, rubocop
+make audit  # RustSec advisories for the Rust dependencies
+make formal # Lean proofs
 ```
+
+`nix build` builds the module (`lib/wasmo.wasm`), and `nix flake check` runs the Rust tests and the proofs in the sandbox. `rust-toolchain.toml` selects the Rust toolchain for both rustup and the flake.
 
 `wasmo.wasm` is a generated build artifact and is never committed to `master`; run `make wasm` before running an individual adapter's test runner directly from a local checkout (`make test` and `make lint` build and copy it automatically). See `AGENTS.md` for architecture invariants, conformance/parity ratchets, and service addition steps.
 

@@ -1567,6 +1567,10 @@ fn call(region: &mut Region, ctx: &mut Ctx<'_>, operation: &str, input: &Value) 
 }
 
 impl Service for CloudWatch {
+    fn name(&self) -> &'static str {
+        "cloudwatch"
+    }
+
     fn signing_name(&self) -> &'static str {
         "monitoring"
     }

@@ -1722,6 +1722,10 @@ fn admin(region: &mut Region, ctx: &mut Ctx<'_>, operation: &str, input: &Value)
 }
 
 impl Service for Logs {
+    fn name(&self) -> &'static str {
+        "logs"
+    }
+
     fn signing_name(&self) -> &'static str {
         "logs"
     }

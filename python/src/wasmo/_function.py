@@ -24,12 +24,12 @@ class FunctionContext:
         self.invocation_type: str = meta["invocationType"]
         self.client_context: str | None = meta.get("clientContext")
         self.environment: dict[str, str] = dict(meta["environment"])
-        self._deadline_ms: float = meta["deadlineMs"]
+        self._deadline: float = time.monotonic() + meta["timeoutSeconds"]
         self._lines: list[str] = []
         self._lock = threading.Lock()
 
     def get_remaining_time_in_millis(self) -> int:
-        return max(0, int(self._deadline_ms - time.time() * 1000))
+        return max(0, int((self._deadline - time.monotonic()) * 1000))
 
     def log(self, message: str) -> None:
         """Append a line to the invocation log that Invoke returns with LogType Tail."""

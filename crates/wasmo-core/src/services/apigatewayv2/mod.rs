@@ -942,6 +942,10 @@ fn special(
 }
 
 impl Service for ApiGatewayV2 {
+    fn name(&self) -> &'static str {
+        "apigatewayv2"
+    }
+
     fn signing_name(&self) -> &'static str {
         "apigateway"
     }
@@ -967,6 +971,14 @@ impl Service for ApiGatewayV2 {
         })();
         self.regions.insert(key, region);
         result
+    }
+
+    fn api_owner(&self, region: &str, api_id: &str) -> Option<String> {
+        self.regions
+            .iter()
+            .filter(|((_, r), state)| r == region && state.apis.contains_key(api_id))
+            .map(|((account, _), _)| account.clone())
+            .min()
     }
 
     fn serve(&mut self, ctx: &mut Ctx<'_>, api_id: &str, req: &Request) -> Option<Response> {

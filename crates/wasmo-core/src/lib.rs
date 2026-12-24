@@ -3,27 +3,32 @@ pub mod codec;
 pub mod env;
 pub mod jsonpath;
 pub mod model;
+pub mod protocol;
 pub mod query;
+pub mod registry;
 pub mod route;
 pub mod sdk;
 pub mod service;
 pub mod services;
+mod waiters;
 pub mod wire;
 pub mod xml;
 
-use std::any::Any;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::io::Read;
 
 use serde_json::Value;
 
-use codec::rest::{BodyFormat, HttpRequest};
-use codec::{AwsError, cbor, json, query as query_codec, rest};
+use codec::AwsError;
 use env::Env;
-use model::{Operation, Shape};
+use protocol::{
+    Protocol, parse_input, request_protocol, resolve, serialize_error, serialize_output, stamp,
+};
+use registry::{ServiceId, Services};
 use route::Route;
-use service::{Arn, Call, Ctx, Delivery, Effects, OpResult, Service, ServiceModel, Settlement};
-use services::lambda::{Completion, InvokeResult, Lambda};
+use service::{Arn, Call, Ctx, Delivery, Effects, OpResult, Settlement};
+use services::lambda::{Completion, InvokeResult};
+use waiters::{Caller, Deferred, Waiter, Waiters};
 use wire::{Request, Response};
 
 const MAX_DELIVERY_HOPS: usize = 256;
@@ -32,47 +37,34 @@ pub const MAX_DECOMPRESSED_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
 pub struct Emulator<E: Env> {
     env: E,
-    services: Vec<Box<dyn Service>>,
-    waiters: HashMap<String, Waiter>,
-    /// Responses of waiting requests whose token settled, not yet returned.
-    ready: Vec<(String, Response)>,
+    services: Services,
+    waiters: Waiters,
     deliveries: VecDeque<Delivery>,
-    calls: VecDeque<(usize, Call)>,
+    calls: VecDeque<(ServiceId, Call)>,
     settled: VecDeque<(String, Settlement)>,
     /// Count of handled requests; stream event sources that failed retry on a later one.
     tick: u64,
 }
 
-/// What waits for a token left in `Ctx::awaiting`.
-enum Waiter {
-    /// An SDK request whose response is the operation output.
-    Sdk(Deferred),
-    /// A raw `execute-api` request.
-    Raw,
-    /// A `Ctx::call` whose caller gets the output through `Service::answer`.
-    Call {
-        caller: usize,
-        id: String,
-        account: String,
-        region: String,
+/// Why no service takes a signed request.
+enum Rejection {
+    NotEmulated,
+    /// No service of the signing name takes the `X-Amz-Target` prefix; the
+    /// error is written the way `fallback` writes its errors.
+    Target {
+        fallback: ServiceId,
+        prefix: String,
+        /// Whether a service has this prefix but refused the request.
+        known: bool,
     },
-}
-
-/// A response held back until the token it waits for settles.
-struct Deferred {
-    service: usize,
-    operation: String,
-    protocol: &'static str,
-    request_id: String,
 }
 
 impl<E: Env> Emulator<E> {
     pub fn new(env: E) -> Self {
         Self {
             env,
-            services: services::all(),
-            waiters: HashMap::new(),
-            ready: Vec::new(),
+            services: Services::default(),
+            waiters: Waiters::default(),
             deliveries: VecDeque::new(),
             calls: VecDeque::new(),
             settled: VecDeque::new(),
@@ -96,50 +88,11 @@ impl<E: Env> Emulator<E> {
                 "wasmo: unable to determine the target service".to_string(),
             );
         };
-        let Some(fallback_index) = self.services.iter().position(|s| s.signing_name() == name)
-        else {
-            return Response::text(400, format!("wasmo: service '{name}' is not emulated"));
+        let id = match self.select(name, req) {
+            Ok(id) => id,
+            Err(rejection) => return self.reject(name, req, rejection, request_id),
         };
-        let target_prefix = req
-            .header("x-amz-target")
-            .and_then(|t| t.split_once('.'))
-            .map(|(p, _)| p);
-        let prefix_known = target_prefix.is_some_and(|p| {
-            self.services.iter().any(|s| {
-                s.signing_name() == name && s.model().metadata.target_prefix.as_deref() == Some(p)
-            })
-        });
-        let matched_index = self.services.iter().position(|s| {
-            s.signing_name() == name
-                && s.accepts(req)
-                && target_prefix
-                    .is_none_or(|p| s.model().metadata.target_prefix.as_deref() == Some(p))
-        });
-        let index = match (matched_index, target_prefix) {
-            (Some(i), _) => i,
-            (None, Some(prefix)) => {
-                let model = self.services[fallback_index].model();
-                let protocol = request_protocol(model, req);
-                let message = if prefix_known {
-                    format!(
-                        "wasmo: service '{name}' rejected request for X-Amz-Target prefix '{prefix}'"
-                    )
-                } else {
-                    format!("wasmo: unknown X-Amz-Target prefix '{prefix}'")
-                };
-                let mut res = serialize_error(
-                    model,
-                    protocol,
-                    None,
-                    &AwsError::new(400, "UnknownOperationException", message),
-                    &request_id,
-                );
-                stamp(&mut res, protocol, request_id);
-                return res;
-            }
-            (None, None) => fallback_index,
-        };
-        let service = &mut self.services[index];
+        let service = self.services.get_mut(id);
         let model = service.model();
         let mut host = host;
         let vhost = service
@@ -220,10 +173,10 @@ impl<E: Env> Emulator<E> {
                         effects = fx;
                         match effects.awaiting.take() {
                             Some(token) => {
-                                self.waiters.insert(
+                                self.waiters.wait(
                                     token.clone(),
                                     Waiter::Sdk(Deferred {
-                                        service: index,
+                                        service: id,
                                         operation: op.name.clone(),
                                         protocol,
                                         request_id: request_id.clone(),
@@ -244,7 +197,7 @@ impl<E: Env> Emulator<E> {
             }
             (None, _) => {
                 let code = match protocol {
-                    "query" | "ec2" => "InvalidAction",
+                    Protocol::Query | Protocol::Ec2 => "InvalidAction",
                     _ => "UnknownOperationException",
                 };
                 serialize_error(
@@ -257,14 +210,78 @@ impl<E: Env> Emulator<E> {
             }
         };
         let endpoint = format!("http://{host}");
-        self.absorb(index, effects);
+        self.absorb(id, effects);
         self.settle_all(&endpoint);
         if let Some(token) = res.awaiting.clone() {
-            return self.take_ready(&token).unwrap_or(res);
+            return self.waiters.collect(&token).unwrap_or(res);
         }
         if req.method.eq_ignore_ascii_case("HEAD") || res.status == 304 {
             res.body.clear();
         }
+        stamp(&mut res, protocol, request_id);
+        res
+    }
+
+    /// Picks the service a request signed for `name` addresses.
+    fn select(&self, name: &str, req: &Request) -> Result<ServiceId, Rejection> {
+        let candidates = self.services.by_signing_name(name);
+        let fallback = *candidates.first().ok_or(Rejection::NotEmulated)?;
+        let Some((prefix, _)) = req.header("x-amz-target").and_then(|t| t.split_once('.')) else {
+            return Ok(candidates
+                .iter()
+                .copied()
+                .find(|id| self.services.get(*id).accepts(req))
+                .unwrap_or(fallback));
+        };
+        let mut known = false;
+        for id in candidates {
+            let service = self.services.get(*id);
+            if service.model().metadata.target_prefix.as_deref() == Some(prefix) {
+                if service.accepts(req) {
+                    return Ok(*id);
+                }
+                known = true;
+            }
+        }
+        Err(Rejection::Target {
+            fallback,
+            prefix: prefix.to_string(),
+            known,
+        })
+    }
+
+    fn reject(
+        &self,
+        name: &str,
+        req: &Request,
+        rejection: Rejection,
+        request_id: String,
+    ) -> Response {
+        let (fallback, message) = match rejection {
+            Rejection::NotEmulated => {
+                return Response::text(400, format!("wasmo: service '{name}' is not emulated"));
+            }
+            Rejection::Target {
+                fallback,
+                prefix,
+                known: true,
+            } => (
+                fallback,
+                format!(
+                    "wasmo: service '{name}' rejected request for X-Amz-Target prefix '{prefix}'"
+                ),
+            ),
+            Rejection::Target {
+                fallback, prefix, ..
+            } => (
+                fallback,
+                format!("wasmo: unknown X-Amz-Target prefix '{prefix}'"),
+            ),
+        };
+        let model = self.services.get(fallback).model();
+        let protocol = request_protocol(model, req);
+        let error = AwsError::new(400, "UnknownOperationException", message);
+        let mut res = serialize_error(model, protocol, None, &error, &request_id);
         stamp(&mut res, protocol, request_id);
         res
     }
@@ -275,25 +292,23 @@ impl<E: Env> Emulator<E> {
         let endpoint = format!("http://{}", req.header("host").unwrap_or("wasmo.local"));
         let mut r = req.clone();
         r.path = api.path;
-        for index in 0..self.services.len() {
-            let mut ctx = Ctx::new(
-                route::DEFAULT_ACCOUNT,
-                api.region.clone(),
-                endpoint.clone(),
-                &mut self.env,
-            );
-            let Some(res) = self.services[index].serve(&mut ctx, &api.id, &r) else {
+        for id in self.services.ids() {
+            let Some(account) = self.services.get(id).api_owner(&api.region, &api.id) else {
+                continue;
+            };
+            let mut ctx = Ctx::new(account, api.region.clone(), endpoint.clone(), &mut self.env);
+            let Some(res) = self.services.get_mut(id).serve(&mut ctx, &api.id, &r) else {
                 continue;
             };
             let mut fx = ctx.effects();
             let token = fx.awaiting.take();
             if let Some(t) = &token {
-                self.waiters.insert(t.clone(), Waiter::Raw);
+                self.waiters.wait(t.clone(), Waiter::Raw);
             }
-            self.absorb(index, fx);
+            self.absorb(id, fx);
             self.settle_all(&endpoint);
             return match token {
-                Some(t) => self.take_ready(&t).unwrap_or(Response::awaiting(t)),
+                Some(t) => self.waiters.collect(&t).unwrap_or(Response::awaiting(t)),
                 None => res,
             };
         }
@@ -327,20 +342,19 @@ impl<E: Env> Emulator<E> {
         let id = result.id.clone();
         let mut ran = false;
         if !id.is_empty()
-            && let Some(li) = self.lambda_index()
-            && let Some((account, region, endpoint)) = lambda_mut(&mut self.services[li]).scope(&id)
+            && let Some((account, region, endpoint)) = self.services.lambda().scope(&id)
         {
             ran = true;
             let mut ctx = Ctx::new(account, region, endpoint.clone(), &mut self.env);
             let Completion {
                 response,
                 sqs_deletes,
-            } = lambda_mut(&mut self.services[li]).complete(&mut ctx, result);
+            } = self.services.lambda_mut().complete(&mut ctx, result);
             let fx = ctx.effects();
             for delete in sqs_deletes {
                 self.delete_messages(&delete.queue_arn, &delete.receipt_handles, &endpoint);
             }
-            self.absorb(li, fx);
+            self.absorb(self.services.lambda_id(), fx);
             if let Some(r) = response {
                 self.settled.push_back((id, Settlement::Output(r)));
             }
@@ -348,34 +362,18 @@ impl<E: Env> Emulator<E> {
         }
         let out = match await_token.as_deref() {
             Some("") => None,
-            Some(token) => self.take_ready(token),
-            None if ran => (!self.ready.is_empty()).then(|| self.ready.remove(0).1),
+            Some(token) => self.waiters.collect(token),
+            None if ran => self.waiters.collect_oldest(),
             None => None,
         };
         if let Some(cancel) = cancel_await.as_deref().filter(|s| !s.is_empty()) {
-            self.waiters.remove(cancel);
-            self.ready.retain(|(t, _)| t != cancel);
+            self.waiters.cancel(cancel);
         }
         out
     }
 
-    fn take_ready(&mut self, token: &str) -> Option<Response> {
-        let at = self.ready.iter().position(|(t, _)| t == token)?;
-        Some(self.ready.remove(at).1)
-    }
-
-    fn lambda_index(&self) -> Option<usize> {
-        self.services
-            .iter()
-            .position(|s| s.signing_name() == "lambda")
-    }
-
-    fn service_index(&self, model: &str) -> Option<usize> {
-        self.services.iter().position(|s| s.model().name == model)
-    }
-
     /// Queues what a call of the service at `origin` left behind.
-    fn absorb(&mut self, origin: usize, fx: Effects) {
+    fn absorb(&mut self, origin: ServiceId, fx: Effects) {
         self.deliveries.extend(fx.outbox);
         self.calls.extend(fx.calls.into_iter().map(|c| (origin, c)));
         self.settled.extend(fx.settled);
@@ -406,11 +404,10 @@ impl<E: Env> Emulator<E> {
         self.deliveries.clear();
         self.calls.clear();
         self.settled.clear();
-        let pending_waiters: Vec<(String, Waiter)> = self.waiters.drain().collect();
-        for (token, waiter) in pending_waiters {
+        for (token, waiter) in self.waiters.settle_all() {
             match waiter {
                 Waiter::Sdk(d) => {
-                    let model = self.services[d.service].model();
+                    let model = self.services.get(d.service).model();
                     let op = model.operations.get(&d.operation);
                     let mut err = AwsError::new(
                         500,
@@ -420,24 +417,19 @@ impl<E: Env> Emulator<E> {
                     err.sender_fault = false;
                     let mut res = serialize_error(model, d.protocol, op, &err, &d.request_id);
                     stamp(&mut res, d.protocol, d.request_id);
-                    self.ready.push((token, res));
+                    self.waiters.finish(token, res);
                 }
                 Waiter::Raw => {
-                    self.ready.push((
-                        token,
-                        Response::new(
-                            500,
-                            "application/json",
-                            br#"{"message":"Internal server error"}"#.to_vec(),
-                        ),
-                    ));
+                    let body = br#"{"message":"Internal server error"}"#.to_vec();
+                    self.waiters
+                        .finish(token, Response::new(500, "application/json", body));
                 }
-                Waiter::Call { .. } => {}
+                Waiter::Call(_) => {}
             }
         }
     }
 
-    fn run_call(&mut self, origin: usize, call: Call, endpoint: &str) {
+    fn run_call(&mut self, origin: ServiceId, call: Call, endpoint: &str) {
         let Call {
             id,
             service,
@@ -447,25 +439,38 @@ impl<E: Env> Emulator<E> {
             region,
             sdk,
         } = call;
-        let target = self.service_index(&service);
-        let op = target.and_then(|t| self.services[t].model().operations.get(&operation));
+        let target = self.services.by_name(&service);
+        let op = target.and_then(|t| self.services.get(t).model().operations.get(&operation));
+        let caller = Caller {
+            service: origin,
+            id,
+            account,
+            region,
+        };
         let (Some(target), Some(op)) = (target, op) else {
             let error = AwsError::new(
                 400,
                 "UnknownOperationException",
                 format!("wasmo: {service} {operation} is not emulated"),
             );
-            self.answer(origin, &id, &account, &region, Err(error), endpoint);
+            self.answer(caller, Err(error), endpoint);
             return;
         };
-        let reg = &self.services[target].model().registry;
+        let reg = &self.services.get(target).model().registry;
         let input = if sdk {
             sdk::input(reg, op, input)
         } else {
             input
         };
-        let mut ctx = Ctx::new(account.clone(), region.clone(), endpoint, &mut self.env);
-        let result = self.services[target]
+        let mut ctx = Ctx::new(
+            caller.account.clone(),
+            caller.region.clone(),
+            endpoint,
+            &mut self.env,
+        );
+        let result = self
+            .services
+            .get_mut(target)
             .call(&mut ctx, &operation, input)
             .map(|out| if sdk { sdk::output(reg, op, out) } else { out });
         let mut fx = ctx.effects();
@@ -474,107 +479,62 @@ impl<E: Env> Emulator<E> {
                 let token = fx.awaiting.take();
                 self.absorb(target, fx);
                 match token {
-                    Some(token) => {
-                        self.waiters.insert(
-                            token,
-                            Waiter::Call {
-                                caller: origin,
-                                id,
-                                account,
-                                region,
-                            },
-                        );
-                    }
-                    None => self.answer(origin, &id, &account, &region, Ok(output), endpoint),
+                    Some(token) => self.waiters.wait(token, Waiter::Call(caller)),
+                    None => self.answer(caller, Ok(output), endpoint),
                 }
             }
-            Err(error) => self.answer(origin, &id, &account, &region, Err(error), endpoint),
+            Err(error) => self.answer(caller, Err(error), endpoint),
         }
     }
 
-    fn answer(
-        &mut self,
-        caller: usize,
-        id: &str,
-        account: &str,
-        region: &str,
-        result: OpResult,
-        endpoint: &str,
-    ) {
-        let mut ctx = Ctx::new(account, region, endpoint, &mut self.env);
-        self.services[caller].answer(&mut ctx, id, result);
+    fn answer(&mut self, caller: Caller, result: OpResult, endpoint: &str) {
+        let mut ctx = Ctx::new(caller.account, caller.region, endpoint, &mut self.env);
+        self.services
+            .get_mut(caller.service)
+            .answer(&mut ctx, &caller.id, result);
         let fx = ctx.effects();
-        self.absorb(caller, fx);
+        self.absorb(caller.service, fx);
     }
 
     fn settle(&mut self, token: String, settlement: Settlement, endpoint: &str) {
-        let Some(waiter) = self.waiters.remove(&token) else {
-            return;
-        };
-        match (waiter, settlement) {
-            (Waiter::Sdk(d), Settlement::Output(result)) => {
-                let service = &self.services[d.service];
-                let model = service.model();
-                let Some(op) = model.operations.get(&d.operation) else {
-                    return;
-                };
-                let mut res = match result {
-                    Ok(output) => {
-                        let mut res =
-                            serialize_output(model, d.protocol, op, &output, &d.request_id);
-                        service.finish(&op.name, &output, &mut res);
-                        res
-                    }
-                    Err(error) => {
-                        serialize_error(model, d.protocol, Some(op), &error, &d.request_id)
-                    }
-                };
-                stamp(&mut res, d.protocol, d.request_id);
-                self.ready.push((token, res));
+        match self.waiters.settle(&token) {
+            None => {}
+            Some(Waiter::Sdk(d)) => {
+                if let Some(res) = self.sdk_response(d, settlement) {
+                    self.waiters.finish(token, res);
+                }
             }
-            (Waiter::Raw, Settlement::Http(res)) | (Waiter::Sdk(_), Settlement::Http(res)) => {
-                self.ready.push((token, res));
-            }
-            (Waiter::Raw, Settlement::Output(_)) => {
-                self.ready.push((
-                    token,
-                    Response::new(
-                        502,
-                        "application/json",
-                        br#"{"message": "Internal server error"}"#.to_vec(),
-                    ),
-                ));
-            }
-            (
-                Waiter::Call {
-                    caller,
-                    id,
-                    account,
-                    region,
-                },
-                settlement,
-            ) => {
-                let result = match settlement {
-                    Settlement::Output(r) => r,
-                    Settlement::Http(res) => Ok(serde_json::json!({
-                        "status": res.status,
-                        "body": String::from_utf8_lossy(&res.body),
-                    })),
-                };
-                self.answer(caller, &id, &account, &region, result, endpoint);
-            }
+            Some(Waiter::Raw) => self.waiters.finish(token, settlement.into_http()),
+            Some(Waiter::Call(caller)) => self.answer(caller, settlement.into_output(), endpoint),
         }
+    }
+
+    fn sdk_response(&self, d: Deferred, settlement: Settlement) -> Option<Response> {
+        let result = match settlement {
+            Settlement::Output(result) => result,
+            Settlement::Http(res) => return Some(res),
+        };
+        let service = self.services.get(d.service);
+        let model = service.model();
+        let op = model.operations.get(&d.operation)?;
+        let mut res = match result {
+            Ok(output) => {
+                let mut res = serialize_output(model, d.protocol, op, &output, &d.request_id);
+                service.finish(&op.name, &output, &mut res);
+                res
+            }
+            Err(error) => serialize_error(model, d.protocol, Some(op), &error, &d.request_id),
+        };
+        stamp(&mut res, d.protocol, d.request_id);
+        Some(res)
     }
 
     /// Polls the enabled event source mappings and hands each new batch to
     /// its function.
     fn pump(&mut self, endpoint: &str) {
-        let Some(li) = self.lambda_index() else {
-            return;
-        };
-        let polls = lambda_mut(&mut self.services[li]).polls(self.tick);
+        let polls = self.services.lambda_mut().polls(self.tick);
         for poll in polls {
-            let Some(si) = self.service_index(poll.source_model()) else {
+            let Some(si) = self.services.by_name(poll.source_model()) else {
                 continue;
             };
             let mut ctx = Ctx::new(
@@ -583,18 +543,18 @@ impl<E: Env> Emulator<E> {
                 endpoint,
                 &mut self.env,
             );
-            let batch = poll.fetch(self.services[si].as_mut(), &mut ctx);
-            let deletes = lambda_mut(&mut self.services[li]).dispatch(&mut ctx, poll, batch);
+            let batch = poll.fetch(self.services.get_mut(si), &mut ctx);
+            let deletes = self.services.lambda_mut().dispatch(&mut ctx, poll, batch);
             let fx = ctx.effects();
             for delete in deletes {
                 self.delete_messages(&delete.queue_arn, &delete.receipt_handles, endpoint);
             }
-            self.absorb(li, fx);
+            self.absorb(self.services.lambda_id(), fx);
         }
     }
 
     fn delete_messages(&mut self, queue_arn: &str, receipt_handles: &[String], endpoint: &str) {
-        let (Some(arn), Some(si)) = (Arn::parse(queue_arn), self.service_index("sqs")) else {
+        let (Some(arn), Some(si)) = (Arn::parse(queue_arn), self.services.by_name("sqs")) else {
             return;
         };
         let mut ctx = Ctx::new(arn.account, arn.region, endpoint, &mut self.env);
@@ -608,7 +568,10 @@ impl<E: Env> Emulator<E> {
                 "QueueUrl": format!("{endpoint}/{}/{}", arn.account, arn.resource),
                 "Entries": entries,
             });
-            let _ = self.services[si].call(&mut ctx, "DeleteMessageBatch", input);
+            let _ = self
+                .services
+                .get_mut(si)
+                .call(&mut ctx, "DeleteMessageBatch", input);
         }
     }
 
@@ -620,17 +583,18 @@ impl<E: Env> Emulator<E> {
         };
         let next_hops = d.hops + 1;
         let mut ctx = Ctx::new(arn.account, arn.region, endpoint, &mut self.env);
-        let index = self
-            .services
-            .iter()
-            .position(|s| s.arn_service() == arn.service);
-        let delivered = index.is_some_and(|i| self.services[i].deliver(&mut ctx, arn.resource, &d));
+        let owner = self.services.by_arn_service(arn.service);
+        let delivered = owner.is_some_and(|id| {
+            self.services
+                .get_mut(id)
+                .deliver(&mut ctx, arn.resource, &d)
+        });
         let mut fx = ctx.effects();
         for item in &mut fx.outbox {
             item.hops = next_hops;
         }
-        if let Some(i) = index {
-            self.absorb(i, fx);
+        if let Some(id) = owner {
+            self.absorb(id, fx);
         }
         if !delivered
             && next_hops < MAX_DELIVERY_HOPS
@@ -643,318 +607,5 @@ impl<E: Env> Emulator<E> {
                 ..d
             });
         }
-    }
-}
-
-const CBOR: &str = "smithy-rpc-v2-cbor";
-/// awsJson with a CBOR body (`application/x-amz-cbor-1.1`), which the AWS SDK
-/// for Java sends to Kinesis.
-const AWS_CBOR: &str = "aws-cbor";
-const AWS_CBOR_CONTENT_TYPE: &str = "application/x-amz-cbor-1.1";
-
-/// Picks the protocol of `req` among those the model lists, so a service
-/// offering several (CloudWatch) answers each client in the one it speaks.
-fn request_protocol<'m>(model: &'m ServiceModel, req: &Request) -> &'m str {
-    let meta = &model.metadata;
-    if meta.protocol == "json"
-        && req
-            .header("content-type")
-            .is_some_and(|c| c.starts_with("application/x-amz-cbor"))
-    {
-        return AWS_CBOR;
-    }
-    if meta.protocols.len() > 1 {
-        let wanted = if req.header("smithy-protocol") == Some("rpc-v2-cbor") {
-            CBOR
-        } else if req.header("x-amz-target").is_some() {
-            "json"
-        } else {
-            "query"
-        };
-        if let Some(p) = meta.protocols.iter().find(|p| *p == wanted) {
-            return p;
-        }
-    }
-    &meta.protocol
-}
-
-fn resolve<'m>(model: &'m ServiceModel, protocol: &str, req: &Request) -> Option<&'m Operation> {
-    match protocol {
-        CBOR => {
-            let (_, op) = req.path.rsplit_once("/operation/")?;
-            model.operations.get(op)
-        }
-        "query" | "ec2" => {
-            let form = query_form(req);
-            let action = query::form_value(&form, "Action")?;
-            model.operations.get(action)
-        }
-        "json" | AWS_CBOR => {
-            let target = req.header("x-amz-target")?;
-            model
-                .operations
-                .get(target.rsplit_once('.').map_or(target, |(_, op)| op))
-        }
-        _ => model.resolve_rest(req),
-    }
-}
-
-fn query_form(req: &Request) -> Vec<(String, String)> {
-    let mut form = query::parse_form(req.query.as_bytes());
-    form.extend(query::parse_form(&req.body));
-    form
-}
-
-fn rest_format(protocol: &str) -> BodyFormat {
-    if protocol == "rest-xml" {
-        BodyFormat::Xml
-    } else {
-        BodyFormat::Json
-    }
-}
-
-fn parse_input(
-    model: &ServiceModel,
-    protocol: &str,
-    op: &Operation,
-    req: &Request,
-) -> Result<Value, AwsError> {
-    let reg = &model.registry;
-    let shape = op.input.as_ref().map(|i| reg.shape(&i.shape));
-    match protocol {
-        CBOR => cbor::parse_input(reg, &req.body, shape, cbor::Epoch::Seconds),
-        AWS_CBOR => cbor::parse_input(reg, &req.body, shape, cbor::Epoch::Millis),
-        "query" => Ok(query_codec::parse_input(
-            &query_form(req),
-            reg,
-            shape,
-            query_codec::Dialect::Query,
-        )),
-        "ec2" => Ok(query_codec::parse_input(
-            &query_form(req),
-            reg,
-            shape,
-            query_codec::Dialect::Ec2,
-        )),
-        "json" => json::parse_input(reg, &req.body, shape),
-        _ => {
-            let http = HttpRequest {
-                path: &req.path,
-                query: &req.query,
-                headers: &req.headers,
-                body: &req.body,
-            };
-            rest::parse_input(reg, op, &http, rest_format(protocol))
-        }
-    }
-}
-
-fn serialize_output(
-    model: &ServiceModel,
-    protocol: &str,
-    op: &Operation,
-    output: &Value,
-    request_id: &str,
-) -> Response {
-    let reg = &model.registry;
-    match protocol {
-        CBOR => {
-            let shape = op.output.as_ref().map(|o| reg.shape(&o.shape));
-            cbor_response(
-                200,
-                cbor::serialize(reg, output, shape, cbor::Epoch::Seconds),
-            )
-        }
-        AWS_CBOR => {
-            let shape = op.output.as_ref().map(|o| reg.shape(&o.shape));
-            Response::new(
-                200,
-                AWS_CBOR_CONTENT_TYPE,
-                cbor::serialize(reg, output, shape, cbor::Epoch::Millis),
-            )
-        }
-        p @ ("query" | "ec2") => {
-            let dialect = if p == "ec2" {
-                query_codec::Dialect::Ec2
-            } else {
-                query_codec::Dialect::Query
-            };
-            let el = query_codec::serialize_output(
-                reg,
-                op,
-                output,
-                model.metadata.xml_namespace.as_deref(),
-                request_id,
-                dialect,
-            );
-            Response::new(200, "text/xml", el.to_xml().into_bytes())
-        }
-        "json" => {
-            let shape = op.output.as_ref().map(|o| reg.shape(&o.shape));
-            Response::new(
-                200,
-                &json_content_type(model),
-                json::serialize_output(reg, output, shape),
-            )
-        }
-        _ => {
-            let r = rest::serialize_output(reg, op, output, rest_format(protocol));
-            Response {
-                status: r.status,
-                headers: r.headers,
-                body: r.body,
-                awaiting: None,
-            }
-        }
-    }
-}
-
-fn json_content_type(model: &ServiceModel) -> String {
-    format!(
-        "application/x-amz-json-{}",
-        model.metadata.json_version.as_deref().unwrap_or("1.0")
-    )
-}
-
-fn error_shape<'m>(
-    model: &'m ServiceModel,
-    op: Option<&Operation>,
-    code: &str,
-) -> Option<(&'m str, &'m Shape)> {
-    let reg = &model.registry;
-    let matches = |name: &str| {
-        reg.get(name).is_some_and(|s| {
-            (s.exception || s.error.is_some())
-                && (name == code || s.error.as_ref().and_then(|e| e.code.as_deref()) == Some(code))
-        })
-    };
-    let listed = op
-        .and_then(|op| model.operations.get(&op.name))
-        .into_iter()
-        .flat_map(|op| op.errors.iter().map(|e| e.shape.as_str()))
-        .find(|name| matches(name));
-    let name = listed.or_else(|| {
-        reg.get_key_value(code)
-            .filter(|(n, _)| matches(n))
-            .map(|(n, _)| n)
-    })?;
-    Some((name, reg.shape(name)))
-}
-
-fn serialize_error(
-    model: &ServiceModel,
-    protocol: &str,
-    op: Option<&Operation>,
-    error: &AwsError,
-    request_id: &str,
-) -> Response {
-    let reg = &model.registry;
-    let modeled = error_shape(model, op, &error.code);
-    let shape = modeled.map(|(_, s)| s);
-    let query_code = modeled.map_or_else(
-        || error.code.clone(),
-        |(name, s)| {
-            s.error
-                .as_ref()
-                .and_then(|e| e.code.clone())
-                .unwrap_or_else(|| name.to_string())
-        },
-    );
-    let status = modeled
-        .and_then(|(_, s)| s.error.as_ref()?.http_status_code)
-        .unwrap_or(error.status);
-    let mut error = error.clone();
-    error.status = status;
-    match protocol {
-        CBOR => {
-            if let Some((name, _)) = modeled {
-                error.code = name.to_string();
-            }
-            let mut res = cbor_response(
-                status,
-                cbor::error_body(reg, &error, shape, cbor::Epoch::Seconds),
-            );
-            query_error_header(model, &mut res, &query_code, error.sender_fault);
-            res
-        }
-        AWS_CBOR => {
-            if let Some((name, _)) = modeled {
-                error.code = name.to_string();
-            }
-            let body = cbor::error_body(reg, &error, shape, cbor::Epoch::Millis);
-            let mut res = Response::new(status, AWS_CBOR_CONTENT_TYPE, body);
-            query_error_header(model, &mut res, &query_code, error.sender_fault);
-            res
-        }
-        p @ ("query" | "ec2") => {
-            let dialect = if p == "ec2" {
-                query_codec::Dialect::Ec2
-            } else {
-                query_codec::Dialect::Query
-            };
-            error.code = query_code;
-            let el = query_codec::serialize_error(reg, &error, shape, request_id, dialect);
-            Response::new(status, "text/xml", el.to_xml().into_bytes())
-        }
-        "json" => {
-            if let Some((name, _)) = modeled {
-                error.code = name.to_string();
-            }
-            let body =
-                serde_json::to_vec(&json::error_body(reg, &error, shape)).expect("json serializes");
-            let mut res = Response::new(status, &json_content_type(model), body);
-            query_error_header(model, &mut res, &query_code, error.sender_fault);
-            res
-        }
-        _ => {
-            if protocol == "rest-xml" {
-                error.code = query_code;
-            } else if let Some((name, _)) = modeled {
-                error.code = name.to_string();
-            }
-            let r = if model.metadata.service_id.as_deref() == Some("S3") {
-                rest::serialize_unwrapped_error(&error, request_id)
-            } else {
-                rest::serialize_error(reg, &error, shape, rest_format(protocol), request_id)
-            };
-            Response {
-                status: r.status,
-                headers: r.headers,
-                body: r.body,
-                awaiting: None,
-            }
-        }
-    }
-}
-
-fn cbor_response(status: u16, body: Vec<u8>) -> Response {
-    let mut res = Response::new(status, "application/cbor", body);
-    res.headers
-        .push(("smithy-protocol".to_string(), "rpc-v2-cbor".to_string()));
-    res
-}
-
-fn query_error_header(model: &ServiceModel, res: &mut Response, query_code: &str, sender: bool) {
-    if model.is_query_compatible() {
-        let fault = if sender { "Sender" } else { "Receiver" };
-        res.headers.push((
-            "x-amzn-query-error".to_string(),
-            format!("{query_code};{fault}"),
-        ));
-    }
-}
-
-fn lambda_mut(service: &mut Box<dyn Service>) -> &mut Lambda {
-    (service.as_mut() as &mut dyn Any)
-        .downcast_mut::<Lambda>()
-        .expect("the lambda service is Lambda")
-}
-
-fn stamp(res: &mut Response, protocol: &str, request_id: String) {
-    res.headers
-        .push(("x-amzn-requestid".to_string(), request_id.clone()));
-    if protocol == "rest-xml" {
-        res.headers
-            .push(("x-amz-request-id".to_string(), request_id));
     }
 }

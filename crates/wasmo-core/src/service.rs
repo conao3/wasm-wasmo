@@ -1,4 +1,3 @@
-use std::any::Any;
 use std::collections::HashMap;
 
 use serde::Deserialize;
@@ -128,6 +127,31 @@ pub struct Call {
 pub enum Settlement {
     Output(OpResult),
     Http(Response),
+}
+
+impl Settlement {
+    /// The operation result a waiting `Ctx::call` receives.
+    pub fn into_output(self) -> OpResult {
+        match self {
+            Self::Output(result) => result,
+            Self::Http(res) => Ok(serde_json::json!({
+                "status": res.status,
+                "body": String::from_utf8_lossy(&res.body),
+            })),
+        }
+    }
+
+    /// The response a waiting `execute-api` request receives.
+    pub fn into_http(self) -> Response {
+        match self {
+            Self::Http(res) => res,
+            Self::Output(_) => Response::new(
+                502,
+                "application/json",
+                br#"{"message": "Internal server error"}"#.to_vec(),
+            ),
+        }
+    }
 }
 
 /// What a service call left for the dispatcher besides its result.
@@ -290,7 +314,11 @@ impl<'a> Ctx<'a> {
 
 pub type OpResult = Result<Value, AwsError>;
 
-pub trait Service: Any {
+pub trait Service {
+    /// Model name (`stepfunctions`, `dynamodbstreams`, ...), the callee name in
+    /// `Call::service`.
+    fn name(&self) -> &'static str;
+
     /// Lower-case SigV4 signing name (`sqs`, `dynamodb`, ...).
     fn signing_name(&self) -> &'static str;
     fn model(&self) -> &'static ServiceModel;
@@ -330,8 +358,14 @@ pub trait Service: Any {
         true
     }
 
-    /// Answers a request to an `execute-api` endpoint of `api_id`. `req.path`
-    /// starts with the stage. Returns None when the API is not this service's.
+    /// The account that owns the API `api_id` in `region`. `execute-api` requests
+    /// are usually unsigned, so the API decides the account they run in.
+    fn api_owner(&self, _region: &str, _api_id: &str) -> Option<String> {
+        None
+    }
+
+    /// Answers a request to an `execute-api` endpoint of `api_id` in the account
+    /// `api_owner` names. `req.path` starts with the stage. Returns None when the API is not this service's.
     /// A response that waits sets `Ctx::awaiting` and is answered with
     /// `Ctx::respond`.
     fn serve(&mut self, _ctx: &mut Ctx<'_>, _api_id: &str, _req: &Request) -> Option<Response> {
@@ -429,6 +463,33 @@ macro_rules! embedded_model {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+
+        /// The laws `formal/Wasmo/Pagination.lean` proves for 32-bit `usize`.
+        #[test]
+        fn pages_cover_every_item_once(
+            len in 0usize..200,
+            limit in prop_oneof![1i64..50, Just(i64::MAX), Just(i64::from(u32::MAX) + 1)],
+            start in prop_oneof![0usize..400, Just(usize::MAX)],
+        ) {
+            let (s, end) = page_bounds(len, start, clamp_limit(limit));
+            prop_assert!(s <= end && end <= len);
+
+            let items: Vec<usize> = (0..len).collect();
+            let mut seen = Vec::new();
+            let mut at = Some(0);
+            while let Some(from) = at {
+                let (page, next) = paginate_slice(&items, from, Some(limit), 10);
+                seen.extend_from_slice(page);
+                prop_assert!(next.is_none_or(|n| n > from));
+                at = next;
+            }
+            prop_assert_eq!(seen, items);
+        }
+    }
 
     #[test]
     fn pagination_saturates_large_limits_and_offsets() {

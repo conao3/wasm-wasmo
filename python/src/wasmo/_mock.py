@@ -5,11 +5,13 @@ import functools
 import inspect
 import io
 import json
+import math
 import os
 import struct
 import threading
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any, TypeVar, overload
 from urllib.parse import urlsplit
 
@@ -19,7 +21,7 @@ import botocore.session
 from botocore.awsrequest import AWSPreparedRequest, AWSResponse
 
 from wasmo._function import Handler, run
-from wasmo._runtime import Instance
+from wasmo._runtime import Clock, Instance
 
 ENDPOINT = "http://wasmo.local"
 REGION = "us-east-1"
@@ -85,6 +87,7 @@ class Mock:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._instance: Instance | None = None
+        self._clock = Clock()
         self._closed = False
         self._generation = 0
         self._functions: dict[str, Handler] = {}
@@ -170,7 +173,7 @@ class Mock:
             if self._closed:
                 raise RuntimeError("wasmo: mock is closed")
             if self._instance is None:
-                self._instance = Instance()
+                self._instance = Instance(self._clock)
             instance = self._instance
             gen = self._generation
             handlers = dict(self._functions)
@@ -239,12 +242,40 @@ class Mock:
         return self.session().resource(service_name, **kwargs)
 
     def reset(self) -> None:
-        """Drop all state. Existing clients keep working against the empty state."""
+        """Drop all state and return the clock to the wall clock.
+
+        Existing clients and registered functions keep working against the empty state.
+        """
         with self._lock:
             if self._closed:
                 raise RuntimeError("wasmo: mock is closed")
             self._generation += 1
             self._instance = None
+            self._clock = Clock()
+
+    def advance(self, delta: timedelta | float) -> None:
+        """Move the mock's clock by ``delta`` (a timedelta or seconds).
+
+        Visibility timeouts, TTLs, and everything else that depends on time pass without waiting.
+        The clock keeps ticking from there.
+        """
+        seconds = delta.total_seconds() if isinstance(delta, timedelta) else float(delta)
+        if not math.isfinite(seconds):
+            raise ValueError("wasmo: delta must be finite")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("wasmo: mock is closed")
+            self._clock.advance(seconds)
+
+    def set_time(self, time: datetime | float) -> None:
+        """Set the clock to ``time`` (a datetime or epoch seconds) and let it tick on."""
+        epoch = time.timestamp() if isinstance(time, datetime) else float(time)
+        if not math.isfinite(epoch):
+            raise ValueError("wasmo: time must be finite")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("wasmo: mock is closed")
+            self._clock.set(epoch)
 
     def close(self) -> None:
         with self._lock:

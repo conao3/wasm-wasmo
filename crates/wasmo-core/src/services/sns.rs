@@ -1471,6 +1471,10 @@ fn subscription_op(
 }
 
 impl Service for Sns {
+    fn name(&self) -> &'static str {
+        "sns"
+    }
+
     fn signing_name(&self) -> &'static str {
         "sns"
     }

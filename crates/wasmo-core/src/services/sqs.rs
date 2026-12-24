@@ -565,6 +565,10 @@ fn requeue(m: &Message) -> Message {
 }
 
 impl Service for Sqs {
+    fn name(&self) -> &'static str {
+        "sqs"
+    }
+
     fn signing_name(&self) -> &'static str {
         "sqs"
     }

@@ -21,13 +21,13 @@ module Wasmo
     def initialize(meta)
       FIELDS.each { |attr, key| instance_variable_set(:"@#{attr}", meta[key]) }
       @environment = meta["environment"].freeze
-      @deadline_ms = meta["deadlineMs"]
+      @deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + meta["timeoutSeconds"]
       @log = +""
       @log_lock = Mutex.new
     end
 
     def get_remaining_time_in_millis # rubocop:disable Naming/AccessorMethodName
-      [(@deadline_ms - Process.clock_gettime(Process::CLOCK_REALTIME, :millisecond)).to_i, 0].max
+      [((@deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)) * 1000).to_i, 0].max
     end
 
     # Appends a line to the invocation log that Invoke returns with LogType Tail.

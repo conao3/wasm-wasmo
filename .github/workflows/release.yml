@@ -34,6 +34,7 @@ env:
     jvm/pom.xml
     dotnet/src/Wasmo/Wasmo.csproj
     python/pyproject.toml
+    python/uv.lock
     ruby/wasmo.gemspec
     ruby/Gemfile.lock
   DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -48,6 +49,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
+      actions: read
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
@@ -58,9 +60,21 @@ jobs:
             echo "::error::Dispatch the release workflow from $DEFAULT_BRANCH."
             exit 1
           fi
-      - uses: actions/checkout@v7.0.1
+      - name: Require a successful ci run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          runs=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f head_sha="$GITHUB_SHA" -f branch="$DEFAULT_BRANCH" -f status=success \
+            --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch")] | length')
+          if [[ "$runs" == 0 ]]; then
+            echo "::error::No successful ci run for $GITHUB_SHA. Wait for it, or start one with: gh workflow run ci.yml --ref $DEFAULT_BRANCH"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - run: scripts/check-actions.sh --strict
       - name: Choose version
         id: version
         env:
@@ -87,7 +101,7 @@ jobs:
             fi
           done
           echo "version=$version" >> "$GITHUB_OUTPUT"
-      - uses: cachix/install-nix-action@v32.1.1
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - name: Commit version bump
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -105,14 +119,14 @@ jobs:
           fi
       - run: nix develop --command make dist
       - run: cat dist/SHA256SUMS
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
           if-no-files-found: error
       - name: Bundle the version commit
         run: git bundle create "$RUNNER_TEMP/release.bundle" "$GITHUB_SHA..HEAD"
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-bundle
           path: ${{ runner.temp }}/release.bundle
@@ -127,8 +141,8 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7.0.1
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-bundle
           path: ${{ runner.temp }}
@@ -154,9 +168,29 @@ jobs:
           git tag -a "v$VERSION" -m "wasmo v$VERSION" "$commit"
           git push --atomic origin "$commit:refs/heads/$DEFAULT_BRANCH" "refs/tags/v$VERSION"
 
+  attest:
+    name: Attest build provenance
+    needs: [check, tag]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - run: sha256sum --check --strict SHA256SUMS
+        working-directory: dist
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+
   npm:
     name: Publish to npm
-    needs: [check, tag]
+    needs: [check, tag, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment:
@@ -166,29 +200,29 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: v${{ needs.check.outputs.version }}
           persist-credentials: false
       - run: scripts/version.sh check "v$VERSION"
         env:
           VERSION: ${{ needs.check.outputs.version }}
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist
-      - uses: actions/setup-node@v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
-      - run: npm install -g npm@latest
+      - run: npm install -g npm@12.2.3
       - run: npm publish "dist/js/conao3-wasmo-$VERSION.tgz" --access public --provenance
         env:
           VERSION: ${{ needs.check.outputs.version }}
 
   pypi:
     name: Publish to PyPI
-    needs: [check, tag]
+    needs: [check, tag, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment:
@@ -198,24 +232,24 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: v${{ needs.check.outputs.version }}
           persist-credentials: false
       - run: scripts/version.sh check "v$VERSION"
         env:
           VERSION: ${{ needs.check.outputs.version }}
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist
-      - uses: pypa/gh-action-pypi-publish@v1.14.3
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist/python/
 
   rubygems:
     name: Publish to RubyGems
-    needs: [check, tag]
+    needs: [check, tag, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment:
@@ -225,28 +259,28 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: v${{ needs.check.outputs.version }}
           persist-credentials: false
       - run: scripts/version.sh check "v$VERSION"
         env:
           VERSION: ${{ needs.check.outputs.version }}
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist
-      - uses: ruby/setup-ruby@v1.349.0
+      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1.349.0
         with:
           ruby-version: "3.3"
-      - uses: rubygems/configure-rubygems-credentials@v2.2.0
+      - uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
       - run: gem push "dist/ruby/wasmo-$VERSION.gem"
         env:
           VERSION: ${{ needs.check.outputs.version }}
 
   nuget:
     name: Publish to NuGet
-    needs: [check, tag]
+    needs: [check, tag, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment:
@@ -256,22 +290,22 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: v${{ needs.check.outputs.version }}
           persist-credentials: false
       - run: scripts/version.sh check "v$VERSION"
         env:
           VERSION: ${{ needs.check.outputs.version }}
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist
-      - uses: actions/setup-dotnet@v6.1.0
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 8.0.x
       - id: login
-        uses: NuGet/login@v1.2.0
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
         with:
           user: ${{ secrets.NUGET_USER }}
       - run: dotnet nuget push "dist/dotnet/Wasmo.$VERSION.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json
@@ -281,7 +315,7 @@ jobs:
 
   maven:
     name: Publish to Maven Central
-    needs: [check, tag]
+    needs: [check, tag, attest]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment:
@@ -290,18 +324,18 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: v${{ needs.check.outputs.version }}
           persist-credentials: false
       - run: scripts/version.sh check "v$VERSION"
         env:
           VERSION: ${{ needs.check.outputs.version }}
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist
-      - uses: cachix/install-nix-action@v32.1.1
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
       - run: |
           cat > "$RUNNER_TEMP/settings.xml" << 'EOF'
           <settings>
@@ -338,18 +372,18 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: v${{ needs.check.outputs.version }}
           fetch-depth: 0
       - run: scripts/version.sh check "v$VERSION"
         env:
           VERSION: ${{ needs.check.outputs.version }}
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist
-      - uses: actions/setup-go@v7.1.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go/go.mod
           cache: false
@@ -372,7 +406,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist

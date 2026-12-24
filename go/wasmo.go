@@ -5,8 +5,9 @@
 // Call [New] to create an isolated [Mock], pass [Mock.Config] to any AWS SDK
 // for Go v2 service client, bind Go callbacks to Lambda functions with
 // [Mock.RegisterFunction], send unsigned raw HTTP requests (such as API
-// Gateway execute-api calls or presigned S3 URLs) through [Mock.Do], and
-// release the instance with [Mock.Close]. SigV4 signatures are not
+// Gateway execute-api calls or presigned S3 URLs) through [Mock.Do], move the
+// mock's clock with [Mock.Advance] and [Mock.SetTime], drop all state with
+// [Mock.Reset], and release the instance with [Mock.Close]. SigV4 signatures are not
 // cryptographically verified because traffic never leaves the test process;
 // requests are routed from the credential scope and request headers.
 package wasmo
@@ -18,6 +19,7 @@ import (
 	_ "embed"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -36,6 +38,8 @@ var wasmBinary []byte
 
 const endpoint = "http://wasmo.local"
 
+var errClosed = errors.New("wasmo: mock is closed")
+
 type engine struct {
 	runtime  wazero.Runtime
 	compiled wazero.CompiledModule
@@ -51,8 +55,12 @@ func loadEngine(ctx context.Context) (*engine, error) {
 	engineOnce.Do(func() {
 		rt := wazero.NewRuntime(ctx)
 		_, err := rt.NewHostModuleBuilder("wasmo").
-			NewFunctionBuilder().WithFunc(func() float64 {
-			return float64(time.Now().UnixNano()) / 1e6
+			NewFunctionBuilder().WithFunc(func(ctx context.Context) float64 {
+			now := time.Now()
+			if c, ok := ctx.Value(hostCallKey{}).(*hostCall); ok {
+				now = now.Add(c.clockOffset)
+			}
+			return float64(now.UnixMicro()) / 1e3
 		}).Export("now_ms").
 			NewFunctionBuilder().WithFunc(func(_ context.Context, m api.Module, ptr, length uint32) {
 			buf, ok := m.Memory().Read(ptr, length)
@@ -64,7 +72,7 @@ func loadEngine(ctx context.Context) (*engine, error) {
 			}
 		}).Export("random_fill").
 			NewFunctionBuilder().WithFunc(func(ctx context.Context, m api.Module, metaPtr, metaLen, payloadPtr, payloadLen uint32) {
-			q, ok := ctx.Value(queueKey{}).(*[]invocation)
+			c, ok := ctx.Value(hostCallKey{}).(*hostCall)
 			if !ok {
 				panic("wasmo: invoke outside a request")
 			}
@@ -73,7 +81,7 @@ func loadEngine(ctx context.Context) (*engine, error) {
 			if !ok1 || !ok2 {
 				panic("wasmo: invoke out of range")
 			}
-			*q = append(*q, invocation{meta: append([]byte(nil), meta...), payload: append([]byte(nil), payload...)})
+			*c.pending = append(*c.pending, invocation{meta: append([]byte(nil), meta...), payload: append([]byte(nil), payload...)})
 		}).Export("invoke").
 			Instantiate(ctx)
 		if err != nil {
@@ -101,6 +109,8 @@ type Mock struct {
 	closed     bool
 	poisoned   error
 	generation uint64
+	// clockOffset is what Advance and SetTime add to the wall clock.
+	clockOffset time.Duration
 
 	fnMu      sync.Mutex
 	functions map[string]Handler
@@ -116,13 +126,68 @@ func New(ctx context.Context) (*Mock, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Mock{
-		module:   mod,
-		alloc:    mod.ExportedFunction("wasmo_alloc"),
-		free:     mod.ExportedFunction("wasmo_free"),
-		handle:   mod.ExportedFunction("wasmo_handle"),
-		complete: mod.ExportedFunction("wasmo_complete"),
-	}, nil
+	m := &Mock{}
+	m.use(mod)
+	return m, nil
+}
+
+func (m *Mock) use(mod api.Module) {
+	m.module = mod
+	m.alloc = mod.ExportedFunction("wasmo_alloc")
+	m.free = mod.ExportedFunction("wasmo_free")
+	m.handle = mod.ExportedFunction("wasmo_handle")
+	m.complete = mod.ExportedFunction("wasmo_complete")
+}
+
+// Reset drops all state and returns the clock to the wall clock. Existing
+// clients and registered functions keep working against the empty state. A
+// request that is still running a Lambda handler fails, and Reset fails after
+// Close.
+func (m *Mock) Reset(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return errClosed
+	}
+	eng, err := loadEngine(ctx)
+	if err != nil {
+		return err
+	}
+	mod, err := eng.runtime.InstantiateModule(ctx, eng.compiled, wazero.NewModuleConfig().WithName(""))
+	if err != nil {
+		return err
+	}
+	old := m.module
+	m.use(mod)
+	m.generation++
+	m.poisoned = nil
+	m.clockOffset = 0
+	return old.Close(ctx)
+}
+
+// Advance moves the mock's clock by d, so visibility timeouts, TTLs, and
+// schedules that depend on time pass without waiting. The clock keeps ticking
+// from there. It fails after Close.
+func (m *Mock) Advance(d time.Duration) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return errClosed
+	}
+	m.clockOffset += d
+	return nil
+}
+
+// SetTime sets the mock's clock to t. The clock keeps ticking from there. It
+// fails after Close.
+func (m *Mock) SetTime(t time.Time) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return errClosed
+	}
+	m.clockOffset = time.Until(t)
+	return nil
 }
 
 // Close releases the WebAssembly instance.
@@ -322,7 +387,7 @@ func (m *Mock) exchange(ctx context.Context, meta, body []byte) (*responseMeta, 
 		m.mu.Lock()
 		if m.closed {
 			m.mu.Unlock()
-			return nil, nil, fmt.Errorf("wasmo: mock is closed")
+			return nil, nil, errClosed
 		}
 		if m.generation != gen {
 			m.mu.Unlock()
@@ -353,7 +418,7 @@ func (m *Mock) exchange(ctx context.Context, meta, body []byte) (*responseMeta, 
 		m.mu.Lock()
 		if m.closed {
 			m.mu.Unlock()
-			return nil, nil, fmt.Errorf("wasmo: mock is closed")
+			return nil, nil, errClosed
 		}
 		if m.generation != gen {
 			m.mu.Unlock()
@@ -383,7 +448,7 @@ func (m *Mock) exchange(ctx context.Context, meta, body []byte) (*responseMeta, 
 
 func (m *Mock) roundtrip(ctx context.Context, fn api.Function, pending *[]invocation, meta, body []byte) ([]byte, error) {
 	if m.closed {
-		return nil, fmt.Errorf("wasmo: mock is closed")
+		return nil, errClosed
 	}
 	if m.poisoned != nil {
 		return nil, fmt.Errorf("wasmo: instance poisoned by previous trap: %w", m.poisoned)
@@ -399,7 +464,7 @@ func (m *Mock) roundtrip(ctx context.Context, fn api.Function, pending *[]invoca
 		}
 		return nil, err
 	}
-	res, err := fn.Call(context.WithValue(ctx, queueKey{}, pending), uint64(metaPtr), uint64(len(meta)), uint64(bodyPtr), uint64(len(body)))
+	res, err := fn.Call(context.WithValue(ctx, hostCallKey{}, &hostCall{pending: pending, clockOffset: m.clockOffset}), uint64(metaPtr), uint64(len(meta)), uint64(bodyPtr), uint64(len(body)))
 	if err != nil {
 		m.poisoned = err
 		return nil, err

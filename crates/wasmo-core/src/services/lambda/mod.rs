@@ -268,6 +268,10 @@ fn split_arn_kind(arn: &str) -> Option<(&str, &str)> {
 }
 
 impl Service for Lambda {
+    fn name(&self) -> &'static str {
+        "lambda"
+    }
+
     fn signing_name(&self) -> &'static str {
         "lambda"
     }

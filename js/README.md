@@ -13,11 +13,21 @@ const aws = mockAws();
 const s3 = new S3Client(aws.clientConfig);
 const ddb = DynamoDBDocumentClient.from(new DynamoDBClient(aws.clientConfig));
 
-aws.reset(); // drop all state
+aws.reset(); // drop all state, keep clients and registered functions
 aws.close(); // later requests reject
 ```
 
 `clientConfig` holds `endpoint`, `region` (`us-east-1`), dummy `credentials`, and `requestHandler`. Spread it to add client options, e.g. `new S3Client({ ...aws.clientConfig, forcePathStyle: true })`. S3 `GetObject` returns a `Readable` with `transformToByteArray()` and `transformToString()`, as with the real service.
+
+`aws.fetch(url, init)` sends a raw HTTP request, such as an `execute-api` call or a presigned URL. It takes the arguments of the global `fetch` and returns a `Response`; a URL given as a string reaches the mock as written.
+
+```ts
+const res = await aws.fetch(`https://${apiId}.execute-api.us-east-1.amazonaws.com/prod/pets/7`);
+```
+
+`aws.advance(ms)` and `aws.setTime(date)` move the mock's clock, so visibility timeouts, TTLs, and schedules pass without waiting. The clock keeps ticking from there, and `aws.reset()` returns it to the wall clock.
+
+A 12-digit `accessKeyId` selects that account, e.g. `{ ...aws.clientConfig, credentials: { accessKeyId: "111122223333", secretAccessKey: "test" } }`. Any other key uses `000000000000`.
 
 node:test (also runs under `bun test`):
 

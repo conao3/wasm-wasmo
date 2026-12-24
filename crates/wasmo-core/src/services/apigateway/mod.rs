@@ -115,6 +115,10 @@ fn api<'r>(
 }
 
 impl Service for ApiGateway {
+    fn name(&self) -> &'static str {
+        "apigateway"
+    }
+
     fn signing_name(&self) -> &'static str {
         "apigateway"
     }
@@ -151,6 +155,14 @@ impl Service for ApiGateway {
         })();
         *self.region(ctx) = region;
         result
+    }
+
+    fn api_owner(&self, region: &str, api_id: &str) -> Option<String> {
+        self.regions
+            .iter()
+            .filter(|((_, r), state)| r == region && state.apis.contains_key(api_id))
+            .map(|((account, _), _)| account.clone())
+            .min()
     }
 
     fn serve(&mut self, ctx: &mut Ctx<'_>, api_id: &str, req: &Request) -> Option<Response> {

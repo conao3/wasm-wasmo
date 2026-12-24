@@ -15,13 +15,19 @@ import java.net.URI;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.Deque;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
@@ -31,7 +37,6 @@ import software.amazon.awssdk.http.ExecutableHttpRequest;
 import software.amazon.awssdk.http.HttpExecuteRequest;
 import software.amazon.awssdk.http.HttpExecuteResponse;
 import software.amazon.awssdk.http.SdkHttpClient;
-import software.amazon.awssdk.http.SdkHttpRequest;
 import software.amazon.awssdk.http.SdkHttpResponse;
 import software.amazon.awssdk.regions.Region;
 
@@ -58,6 +63,29 @@ public final class Wasmo implements SdkHttpClient {
     private long generation;
     private Throwable poisoned;
 
+    /** What {@link #advance} and {@link #setTime} add to the wall clock. */
+    private long clockOffsetMillis;
+
+    /**
+     * The answer to a raw {@link #request}.
+     *
+     * @param status the HTTP status code
+     * @param headers the response headers by lower-case name
+     * @param body the response body
+     */
+    public record Response(int status, Map<String, List<String>> headers, byte[] body) {
+        /** The first value of the header with this name, in any case. */
+        public Optional<String> header(String name) {
+            return headers.getOrDefault(name.toLowerCase(Locale.ROOT), List.of()).stream()
+                    .findFirst();
+        }
+
+        /** The body decoded as UTF-8. */
+        public String bodyAsString() {
+            return new String(body, StandardCharsets.UTF_8);
+        }
+    }
+
     private record DecodedFrame(Map<String, Object> res, byte[] frame, int bodyOffset) {}
 
     private record RunOutcome(byte[] meta, byte[] payload, Error fatal) {}
@@ -65,6 +93,10 @@ public final class Wasmo implements SdkHttpClient {
     private record InitialFrame(long generation, byte[] frame) {}
 
     private Wasmo() {
+        instantiate();
+    }
+
+    private void instantiate() {
         instance =
                 Instance.builder(WasmoModule.load())
                         .withImportValues(imports())
@@ -90,7 +122,8 @@ public final class Wasmo implements SdkHttpClient {
                         FunctionType.of(List.of(), List.of(ValType.F64)),
                         (inst, args) ->
                                 new long[] {
-                                    Double.doubleToRawLongBits(System.currentTimeMillis())
+                                    Double.doubleToRawLongBits(
+                                            System.currentTimeMillis() + clockOffsetMillis)
                                 });
         var randomFill =
                 new HostFunction(
@@ -133,6 +166,75 @@ public final class Wasmo implements SdkHttpClient {
         Objects.requireNonNull(name, "name");
         Objects.requireNonNull(handler, "handler");
         functions.put(name, handler);
+    }
+
+    /**
+     * Drops all state and returns the clock to the wall clock. Existing clients and registered
+     * functions keep working against the empty state. A request that is still running a Lambda
+     * handler fails.
+     *
+     * @throws IllegalStateException when the mock is closed
+     */
+    public synchronized void reset() {
+        ensureNotClosed();
+        instantiate();
+        generation++;
+        poisoned = null;
+        clockOffsetMillis = 0;
+    }
+
+    /**
+     * Moves the mock's clock by {@code duration}, so visibility timeouts, TTLs, and everything else
+     * that depends on time pass without waiting. The clock keeps ticking from there.
+     *
+     * @throws IllegalStateException when the mock is closed
+     */
+    public synchronized void advance(Duration duration) {
+        ensureNotClosed();
+        clockOffsetMillis = Math.addExact(clockOffsetMillis, duration.toMillis());
+    }
+
+    /**
+     * Sets the mock's clock to {@code time}, from where it keeps ticking.
+     *
+     * @throws IllegalStateException when the mock is closed
+     */
+    public synchronized void setTime(Instant time) {
+        ensureNotClosed();
+        clockOffsetMillis = Math.subtractExact(time.toEpochMilli(), System.currentTimeMillis());
+    }
+
+    /**
+     * Sends a raw HTTP request without headers or body; see {@link #request(String, String, Map,
+     * byte[])}.
+     */
+    public Response request(String method, String url) {
+        return request(method, url, Map.of(), new byte[0]);
+    }
+
+    /**
+     * Sends a raw HTTP request to the mock, such as an {@code execute-api} call or a presigned URL.
+     * The URL reaches the mock as written, and the {@code host} header defaults to its authority.
+     */
+    public Response request(String method, String url, Map<String, String> headers, byte[] body) {
+        var authority = URI.create(url).getRawAuthority();
+        if (authority == null) {
+            throw new IllegalArgumentException("wasmo: the url needs a host: " + url);
+        }
+        var pairs = new ArrayList<String[]>();
+        headers.forEach(
+                (name, value) -> pairs.add(new String[] {name.toLowerCase(Locale.ROOT), value}));
+        var meta = encodeMeta(method, url, authority, pairs);
+        var decoded = exchange(meta, body);
+        var out = new LinkedHashMap<String, List<String>>();
+        for (var pair : headerPairs(decoded)) {
+            out.computeIfAbsent(pair[0].toLowerCase(Locale.ROOT), k -> new ArrayList<>())
+                    .add(pair[1]);
+        }
+        return new Response(
+                status(decoded),
+                Collections.unmodifiableMap(out),
+                Arrays.copyOfRange(decoded.frame(), decoded.bodyOffset(), decoded.frame().length));
     }
 
     public URI endpoint() {
@@ -254,7 +356,48 @@ public final class Wasmo implements SdkHttpClient {
         } else {
             body = new byte[0];
         }
-        var meta = encodeMeta(http).getBytes(StandardCharsets.UTF_8);
+        var headers = new ArrayList<String[]>();
+        for (Map.Entry<String, List<String>> e : http.headers().entrySet()) {
+            headers.add(
+                    new String[] {
+                        e.getKey().toLowerCase(Locale.ROOT), String.join(",", e.getValue())
+                    });
+        }
+        var uri = http.getUri();
+        var meta = encodeMeta(http.method().name(), uri.toString(), uri.getRawAuthority(), headers);
+        var decoded = exchange(meta, body);
+        var response = SdkHttpResponse.builder().statusCode(status(decoded));
+        for (var pair : headerPairs(decoded)) {
+            response.appendHeader(pair[0], pair[1]);
+        }
+        var frame = decoded.frame();
+        int offset = decoded.bodyOffset();
+        return HttpExecuteResponse.builder()
+                .response(response.build())
+                .responseBody(
+                        AbortableInputStream.create(
+                                new ByteArrayInputStream(frame, offset, frame.length - offset)))
+                .build();
+    }
+
+    private static int status(DecodedFrame decoded) {
+        return ((Number) decoded.res().get("status")).intValue();
+    }
+
+    private static List<String[]> headerPairs(DecodedFrame decoded) {
+        var pairs = new ArrayList<String[]>();
+        for (var kv : (List<?>) decoded.res().get("headers")) {
+            var pair = (List<?>) kv;
+            pairs.add(new String[] {(String) pair.get(0), (String) pair.get(1)});
+        }
+        return pairs;
+    }
+
+    /**
+     * Runs one request and every Lambda invocation the module announces for it, until the response
+     * no longer waits for one.
+     */
+    private DecodedFrame exchange(byte[] meta, byte[] body) {
         var pending = new ArrayDeque<byte[][]>();
         var initial = startHandle(pending, meta, body);
         long gen = initial.generation();
@@ -310,38 +453,18 @@ public final class Wasmo implements SdkHttpClient {
             }
         }
 
-        var res = decoded.res();
-        var response =
-                SdkHttpResponse.builder().statusCode(((Number) res.get("status")).intValue());
-        for (var kv : (List<?>) res.get("headers")) {
-            var pair = (List<?>) kv;
-            response.appendHeader((String) pair.get(0), (String) pair.get(1));
-        }
-        var frame = decoded.frame();
-        int offset = decoded.bodyOffset();
-        return HttpExecuteResponse.builder()
-                .response(response.build())
-                .responseBody(
-                        AbortableInputStream.create(
-                                new ByteArrayInputStream(frame, offset, frame.length - offset)))
-                .build();
+        return decoded;
     }
 
-    private static String encodeMeta(SdkHttpRequest http) {
-        var headers = new ArrayList<String[]>();
-        boolean hasHost = false;
-        for (Map.Entry<String, List<String>> e : http.headers().entrySet()) {
-            var name = e.getKey().toLowerCase(Locale.ROOT);
-            hasHost |= name.equals("host");
-            headers.add(new String[] {name, String.join(",", e.getValue())});
-        }
-        if (!hasHost) {
-            headers.add(0, new String[] {"host", http.getUri().getRawAuthority()});
+    private static byte[] encodeMeta(
+            String method, String url, String authority, List<String[]> headers) {
+        if (headers.stream().noneMatch(h -> h[0].equals("host"))) {
+            headers.add(0, new String[] {"host", authority});
         }
         var sb = new StringBuilder("{\"method\":");
-        Json.quote(sb, http.method().name());
+        Json.quote(sb, method);
         sb.append(",\"url\":");
-        Json.quote(sb, http.getUri().toString());
+        Json.quote(sb, url);
         sb.append(",\"headers\":[");
         for (int i = 0; i < headers.size(); i++) {
             if (i > 0) {
@@ -353,7 +476,7 @@ public final class Wasmo implements SdkHttpClient {
             Json.quote(sb, headers.get(i)[1]);
             sb.append(']');
         }
-        return sb.append("]}").toString();
+        return sb.append("]}").toString().getBytes(StandardCharsets.UTF_8);
     }
 
     private RunOutcome run(byte[][] invocation, String awaiting) {
@@ -401,10 +524,14 @@ public final class Wasmo implements SdkHttpClient {
                 out.append('}').toString().getBytes(StandardCharsets.UTF_8), payload, fatal);
     }
 
-    private void ensureOpen(long expectedGen) {
+    private void ensureNotClosed() {
         if (closed) {
             throw new IllegalStateException("wasmo: instance is closed");
         }
+    }
+
+    private void ensureOpen(long expectedGen) {
+        ensureNotClosed();
         if (expectedGen >= 0 && generation != expectedGen) {
             throw new IllegalStateException("wasmo: instance was reset during invocation");
         }

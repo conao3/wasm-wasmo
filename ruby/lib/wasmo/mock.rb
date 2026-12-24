@@ -5,7 +5,8 @@ module Wasmo
   class Mock
     def initialize
       @lock = Mutex.new
-      @instance = Instance.new
+      @clock = Clock.new
+      @instance = Instance.new(@clock)
       @functions = {}
       @closed = false
       @generation = 0
@@ -38,17 +39,32 @@ module Wasmo
       klass.new(**base, **options, plugins: base[:plugins] + Array(options[:plugins]))
     end
 
-    # Drops all state.
+    # Drops all state and returns the clock to the wall clock. Existing clients
+    # and registered functions keep working against the empty state.
     def reset
       old = @lock.synchronize do
         raise ClosedError, "wasmo: mock is closed" if @closed
 
         @generation += 1
         prev = @instance
-        @instance = Instance.new
+        @clock = Clock.new
+        @instance = Instance.new(@clock)
         prev
       end
       old.close(Error.new("wasmo: mock was reset during invocation"))
+    end
+
+    # Moves the mock's clock by +seconds+, so visibility timeouts, TTLs, and
+    # everything else that depends on time pass without waiting. The clock
+    # keeps ticking from there.
+    def advance(seconds)
+      move_clock { |clock| clock.advance(finite(seconds)) }
+    end
+
+    # Sets the mock's clock to +time+ (a Time or epoch seconds), from where it
+    # keeps ticking.
+    def set_time(time) # rubocop:disable Naming/AccessorMethodName
+      move_clock { |clock| clock.set(finite(time)) }
     end
 
     def close
@@ -72,6 +88,22 @@ module Wasmo
     end
 
     private
+
+    def finite(value)
+      seconds = value.to_f
+      raise ArgumentError, "wasmo: time must be finite" unless seconds.finite?
+
+      seconds
+    end
+
+    def move_clock
+      @lock.synchronize do
+        raise ClosedError, "wasmo: mock is closed" if @closed
+
+        yield @clock
+      end
+      nil
+    end
 
     def snapshot
       @lock.synchronize do

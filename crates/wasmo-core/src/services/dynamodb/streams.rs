@@ -311,6 +311,10 @@ impl DynamoDbStreams {
 }
 
 impl Service for DynamoDbStreams {
+    fn name(&self) -> &'static str {
+        "dynamodbstreams"
+    }
+
     fn signing_name(&self) -> &'static str {
         "dynamodb"
     }

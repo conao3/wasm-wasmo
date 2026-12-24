@@ -549,6 +549,10 @@ impl Events {
 }
 
 impl Service for Events {
+    fn name(&self) -> &'static str {
+        "events"
+    }
+
     fn signing_name(&self) -> &'static str {
         "events"
     }

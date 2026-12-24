@@ -28,7 +28,8 @@ type FunctionContext struct {
 	LogStreamName      string
 	InvocationType     string
 	ClientContext      string
-	Deadline           time.Time
+	// Deadline is when the function times out, on the wall clock.
+	Deadline time.Time
 	// Environment holds the function's environment variables and the
 	// variables Lambda sets (AWS_REGION, AWS_LAMBDA_FUNCTION_NAME, ...).
 	Environment map[string]string
@@ -80,7 +81,7 @@ type invocationMeta struct {
 	FunctionVersion    string            `json:"functionVersion"`
 	InvokedFunctionArn string            `json:"invokedFunctionArn"`
 	MemoryLimitInMB    int               `json:"memoryLimitInMB"`
-	DeadlineMs         float64           `json:"deadlineMs"`
+	TimeoutSeconds     int64             `json:"timeoutSeconds"`
 	AwsRequestID       string            `json:"awsRequestId"`
 	LogGroupName       string            `json:"logGroupName"`
 	LogStreamName      string            `json:"logStreamName"`
@@ -104,7 +105,14 @@ type resultMeta struct {
 	CancelAwait string         `json:"cancelAwait,omitempty"`
 }
 
-type queueKey struct{}
+type hostCallKey struct{}
+
+// hostCall is what the host imports need to know about the module call that
+// reaches them.
+type hostCall struct {
+	pending     *[]invocation
+	clockOffset time.Duration
+}
 
 func errorType(err error) string {
 	t := reflect.TypeOf(err)
@@ -143,7 +151,7 @@ func (m *Mock) run(ctx context.Context, inv invocation) (resultMeta, []byte, err
 			LogStreamName:      meta.LogStreamName,
 			InvocationType:     meta.InvocationType,
 			ClientContext:      meta.ClientContext,
-			Deadline:           time.UnixMilli(int64(meta.DeadlineMs)),
+			Deadline:           time.Now().Add(time.Duration(meta.TimeoutSeconds) * time.Second),
 			Environment:        meta.Environment,
 		}
 		hctx, cancel := context.WithDeadline(context.WithValue(ctx, functionContextKey{}, fc), fc.Deadline)

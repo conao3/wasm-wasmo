@@ -525,6 +525,10 @@ fn record_id(ctx: &mut Ctx<'_>) -> String {
 }
 
 impl Service for Firehose {
+    fn name(&self) -> &'static str {
+        "firehose"
+    }
+
     fn signing_name(&self) -> &'static str {
         "firehose"
     }

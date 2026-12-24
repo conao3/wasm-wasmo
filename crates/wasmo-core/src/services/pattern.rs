@@ -225,8 +225,21 @@ fn parse_ipv4(s: &str) -> Option<u32> {
 fn parse_cidr(s: &str) -> Option<(u32, u32)> {
     let (net, len) = s.split_once('/')?;
     let len: u32 = len.parse().ok().filter(|l| *l <= 32)?;
-    let mask = if len == 0 { 0 } else { u32::MAX << (32 - len) };
-    Some((parse_ipv4(net)?, mask))
+    Some((parse_ipv4(net)?, mask_v4(len)))
+}
+
+/// The netmask of an IPv4 prefix of `len <= 32` bits.
+fn mask_v4(len: u32) -> u32 {
+    if len == 0 { 0 } else { u32::MAX << (32 - len) }
+}
+
+/// The netmask of an IPv6 prefix of `len <= 128` bits.
+fn mask_v6(len: u32) -> u128 {
+    if len == 0 {
+        0
+    } else {
+        u128::MAX << (128 - len)
+    }
 }
 
 /// Checks whether `ip` matches an IPv4/IPv6 address or CIDR range `pattern`.
@@ -238,11 +251,11 @@ pub(crate) fn ip_matches(pattern: &str, ip: &str) -> bool {
     match pattern.split_once('/') {
         Some((net, len)) => match (net.parse::<IpAddr>(), addr, len.parse::<u32>()) {
             (Ok(IpAddr::V4(n)), IpAddr::V4(a), Ok(l)) if l <= 32 => {
-                let mask = if l == 0 { 0 } else { u32::MAX << (32 - l) };
+                let mask = mask_v4(l);
                 u32::from(a) & mask == u32::from(n) & mask
             }
             (Ok(IpAddr::V6(n)), IpAddr::V6(a), Ok(l)) if l <= 128 => {
-                let mask = if l == 0 { 0 } else { u128::MAX << (128 - l) };
+                let mask = mask_v6(l);
                 u128::from(a) & mask == u128::from(n) & mask
             }
             _ => false,
@@ -254,7 +267,34 @@ pub(crate) fn ip_matches(pattern: &str, ip: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use serde_json::json;
+
+    proptest! {
+        #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::default() })]
+
+        /// A CIDR range is the addresses that share its first `len` bits, as
+        /// `formal/Wasmo/Cidr.lean` proves for `mask_v4` and `mask_v6`.
+        #[test]
+        fn cidr_ranges_compare_the_leading_bits(
+            net in any::<u32>(), net6 in any::<u128>(),
+            flip in 0u32..128, len in 0u32..=128,
+        ) {
+            use std::net::{Ipv4Addr, Ipv6Addr};
+            let (len4, flip4) = (len.min(32), flip % 32);
+            let cidr = format!("{}/{len4}", Ipv4Addr::from(net));
+            let near = Ipv4Addr::from(net ^ (1 << (31 - flip4))).to_string();
+            prop_assert!(ip_matches(&cidr, &Ipv4Addr::from(net).to_string()));
+            prop_assert_eq!(ip_matches(&cidr, &near), flip4 >= len4);
+            let rule = json!({ "ip": [{ "cidr": cidr }] });
+            prop_assert_eq!(matches(&rule, &json!({ "ip": near })), flip4 >= len4);
+
+            let cidr = format!("{}/{len}", Ipv6Addr::from(net6));
+            let near = Ipv6Addr::from(net6 ^ (1 << (127 - flip))).to_string();
+            prop_assert!(ip_matches(&cidr, &Ipv6Addr::from(net6).to_string()));
+            prop_assert_eq!(ip_matches(&cidr, &near), flip >= len);
+        }
+    }
 
     fn hit(pattern: Value, event: Value) -> bool {
         validate(&pattern).unwrap();

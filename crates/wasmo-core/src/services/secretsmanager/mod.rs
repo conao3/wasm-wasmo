@@ -611,6 +611,10 @@ impl SecretsManager {
 }
 
 impl Service for SecretsManager {
+    fn name(&self) -> &'static str {
+        "secretsmanager"
+    }
+
     fn signing_name(&self) -> &'static str {
         "secretsmanager"
     }

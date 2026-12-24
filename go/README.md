@@ -63,6 +63,9 @@ func TestQueueRoundTrip(t *testing.T) {
 - `m.Config()` returns an `aws.Config` configured with region `us-east-1`, dummy static credentials, endpoint resolution to the mock, and `m` as the `HTTPClient`.
 - `m.RegisterFunction(name, func(ctx context.Context, event json.RawMessage) (json.RawMessage, error))` binds a Go handler to every invocation path of a Lambda function (`Invoke`, SQS/Kinesis/DynamoDB Streams event source mappings, SNS, EventBridge, S3 notifications, Logs subscriptions, Step Functions, and API Gateway). Handlers run outside the mock lock and may call AWS services on the same `Mock`.
 - `m.Do(req *http.Request)` executes raw `*http.Request` calls against the mock, such as API Gateway `execute-api` requests or presigned S3 URLs.
+- `m.Reset(ctx)` drops all state and returns the clock to the wall clock. Clients and registered functions keep working.
+- `m.Advance(d)` and `m.SetTime(t)` move the mock's clock, so visibility timeouts, TTLs, and schedules pass without waiting. The clock keeps ticking from there.
+- A 12-digit access key ID, such as `credentials.NewStaticCredentialsProvider("111122223333", "test", "")` in `cfg.Credentials`, selects that account; any other key uses `000000000000`.
 - `m.Close(ctx)` is idempotent and releases the underlying WebAssembly instance.
 
 ## License

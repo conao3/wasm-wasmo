@@ -361,6 +361,10 @@ impl Account {
 }
 
 impl Service for Iam {
+    fn name(&self) -> &'static str {
+        "iam"
+    }
+
     fn signing_name(&self) -> &'static str {
         "iam"
     }

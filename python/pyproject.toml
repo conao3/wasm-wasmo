@@ -38,6 +38,9 @@ Source = "https://github.com/conao3/wasm-wasmo/tree/master/python"
 Issues = "https://github.com/conao3/wasm-wasmo/issues"
 "Release notes" = "https://github.com/conao3/wasm-wasmo/releases"
 
+[dependency-groups]
+dev = ["pytest>=8"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/wasmo"]
 artifacts = ["src/wasmo/wasmo.wasm"]

@@ -396,6 +396,10 @@ fn emit_status_event(
 }
 
 impl Service for StepFunctions {
+    fn name(&self) -> &'static str {
+        "stepfunctions"
+    }
+
     fn signing_name(&self) -> &'static str {
         "states"
     }

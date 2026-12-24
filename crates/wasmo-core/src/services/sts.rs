@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 
 use crate::codec::AwsError;
 use crate::embedded_model;
+use crate::route::temporary_key;
 use crate::service::{Ctx, InputExt, OpResult, Service, ServiceModel};
 
 const ROLE_TOKEN_PREFIX: &str = "FQoGZXIvYXdzEXAMPLEtokenwasmo";
@@ -28,7 +29,7 @@ fn credentials(ctx: &Ctx<'_>, account: &str, duration: i64, role: Option<&Role<'
         None => format!("{ROLE_TOKEN_PREFIX}{account}"),
     };
     json!({
-        "AccessKeyId": format!("ASIA{account}WSMO"),
+        "AccessKeyId": temporary_key(account),
         "SecretAccessKey": SECRET,
         "SessionToken": token,
         "Expiration": (ctx.now_ms() / 1000.0).floor() as i64 + duration,
@@ -47,6 +48,10 @@ fn validation(message: &str) -> AwsError {
 }
 
 impl Service for Sts {
+    fn name(&self) -> &'static str {
+        "sts"
+    }
+
     fn signing_name(&self) -> &'static str {
         "sts"
     }

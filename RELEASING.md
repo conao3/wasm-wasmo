@@ -11,6 +11,8 @@ Every package ships the same version from `VERSION` and the same `wasmo.wasm`. O
 | `io.github.conao3:wasmo` | Maven Central (Central Portal) | User token, GPG signature | `maven-central` |
 | `github.com/conao3/wasm-wasmo/go` | Go module proxy | `go/v<VERSION>` tag pushed with `GITHUB_TOKEN` | none |
 
+The NuGet package is `Wasmo` because .NET package IDs and namespaces use PascalCase; every other package is lowercase.
+
 ## How the Go module gets `wasmo.wasm`
 
 `go/wasmo.wasm` is a build output and stays out of `master`. For each release, `scripts/go-release.sh` makes one commit on top of the `v<VERSION>` commit that adds the built `go/wasmo.wasm` (and drops its line from `.gitignore`), and tags that commit `go/v<VERSION>`. The commit is reachable only from the tag. `go get github.com/conao3/wasm-wasmo/go@v<VERSION>` resolves the `go/v<VERSION>` tag, so the module zip on the proxy contains the same `wasmo.wasm` as every other package, and `go:embed` needs no generate step on the consumer side.
@@ -25,7 +27,7 @@ Do these once, before the first release. Right before the first release, check t
 
 1. Settings > Environments: create `npm`, `pypi`, `rubygems`, `nuget`, and `maven-central`. Add yourself as a required reviewer on each so every publish waits for an approval, and limit deployment to the branch `master` (the release workflow runs on `master`).
 2. Settings > Rules > Rulesets: add a tag ruleset for `v*` and `go/v*` that blocks deletion and non-fast-forward updates. Allow GitHub Actions to create tags (the `tag` job pushes `v*` and the `go` job pushes `go/v*`).
-3. Settings > Actions > General: keep "Read repository contents" as the default token permission. The `tag`, `go`, and `github-release` jobs request `contents: write` themselves.
+3. Settings > Actions > General: keep "Read repository contents" as the default token permission. The `tag`, `go`, and `github-release` jobs request `contents: write` themselves, and the `attest` job requests `attestations: write` and `id-token: write`.
 
 ### npm (`@conao3/wasmo`)
 
@@ -37,7 +39,7 @@ npm only accepts a trusted publisher for a package that already exists, so the n
 4. Package settings > Publishing access: "Require two-factor authentication and disallow tokens".
 5. After the first real version is on npm, remove the placeholder with `npm unpublish @conao3/wasmo@0.0.0` (allowed within 72 hours of its publication).
 
-The `npm` job publishes with the OIDC token of the run and needs no secret. npm 11.5.1 or later is required, so the job installs the latest npm first.
+The `npm` job publishes with the OIDC token of the run and needs no secret. npm 11.5.1 or later is required, so the job installs the npm version pinned in `release.yml` first.
 
 ### PyPI (`wasmo`)
 
@@ -72,10 +74,10 @@ Nothing to register. pkg.go.dev lists the module after the proxy fetches it; the
 
 ## Release checklist
 
-1. Start from an up-to-date `master` with a green `ci` run. `VERSION` holds the latest published version.
+1. Start from an up-to-date `master` with a green `ci` run. The `check` job stops unless a `ci` run on `master` succeeded for the dispatched commit. The version commit that a release pushes doesn't start `ci` by itself, so to release again right on top of one, run `gh workflow run ci.yml --ref master` first. It also stops when `.github/workflows/actions.lock` misses an action a workflow uses; `gh actions-lock` regenerates the file. `VERSION` holds the latest published version.
 2. Optional dry run: `gh workflow run release.yml --ref master -f version_bump=patch -f dry_run=true`. The `check` job bumps the version in a local commit, runs `make dist` (npm tarball, jar with sources and javadoc jars, nupkg and snupkg, sdist and wheel, gem, and the Go module zip checked by a consumer build), and uploads `dist/` as the `dist` artifact. Nothing is pushed and every publish job is skipped. Download the artifact and look inside the packages if anything packaging-related changed.
-3. Release: `gh workflow run release.yml --ref master -f version_bump=patch` (or `minor`, `major`). The `check` job computes the next version from `VERSION`, stops if `v<VERSION>` or `go/v<VERSION>` already exists, writes `VERSION`, runs `make version` (it rewrites `Cargo.toml`, `Cargo.lock`, `js/package.json`, `js/package-lock.json`, `jvm/pom.xml`, `dotnet/src/Wasmo/Wasmo.csproj`, `python/pyproject.toml`, `ruby/wasmo.gemspec`, and `ruby/Gemfile.lock`), commits `release: v<VERSION>`, and runs `make dist`. The `tag` job checks that the commit is a child of the dispatched commit and touches only those files, then pushes it to `master` and the annotated tag `v<VERSION>` in one atomic push.
-4. Approve the five environments when GitHub asks. Each publish job checks out the tag, checks that it equals `v` + `VERSION` and that every manifest agrees, and publishes the package from the `dist` artifact (the `maven` job rebuilds the jars and compares them with the artifact before it deploys). The `go` job runs only after all five registries succeed, and the GitHub Release (notes generated by GitHub, with `wasmo.wasm`, every package, and `SHA256SUMS`) is created last.
+3. Release: `gh workflow run release.yml --ref master -f version_bump=patch` (or `minor`, `major`). The `check` job computes the next version from `VERSION`, stops if `v<VERSION>` or `go/v<VERSION>` already exists, writes `VERSION`, runs `make version` (it rewrites `Cargo.toml`, `Cargo.lock`, `js/package.json`, `js/package-lock.json`, `jvm/pom.xml`, `dotnet/src/Wasmo/Wasmo.csproj`, `python/pyproject.toml`, `python/uv.lock`, `ruby/wasmo.gemspec`, and `ruby/Gemfile.lock`), commits `release: v<VERSION>`, and runs `make dist`. The `tag` job checks that the commit is a child of the dispatched commit and touches only those files, then pushes it to `master` and the annotated tag `v<VERSION>` in one atomic push.
+4. Approve the five environments when GitHub asks. They wait for the `attest` job, which signs a build provenance attestation for every file in `SHA256SUMS`. Each publish job checks out the tag, checks that it equals `v` + `VERSION` and that every manifest agrees, and publishes the package from the `dist` artifact (the `maven` job rebuilds the jars and compares them with the artifact before it deploys). The `go` job runs only after all five registries succeed, and the GitHub Release (notes generated by GitHub, with `wasmo.wasm`, every package, and `SHA256SUMS`) is created last.
 5. Check every registry:
 
    ```sh
@@ -87,7 +89,7 @@ Nothing to register. pkg.go.dev lists the module after the proxy fetches it; the
    GOPROXY=https://proxy.golang.org go list -m github.com/conao3/wasm-wasmo/go@v<VERSION>
    ```
 
-   Compare the downloaded files with `SHA256SUMS` on the GitHub Release. Maven Central and the NuGet search index can take up to an hour to show a new version.
+   Compare the downloaded files with `SHA256SUMS` on the GitHub Release, and check their provenance with `gh attestation verify <file> --repo conao3/wasm-wasmo`. Maven Central and the NuGet search index can take up to an hour to show a new version.
 
 ## When a publish job fails
 

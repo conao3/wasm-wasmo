@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 
@@ -7,7 +8,8 @@ namespace Wasmo;
 public sealed class FunctionContext
 {
     private readonly StringBuilder _log = new();
-    private readonly long _deadlineMs;
+    private readonly TimeSpan _timeout;
+    private readonly long _started = Stopwatch.GetTimestamp();
 
     internal FunctionContext(JsonElement meta)
     {
@@ -21,7 +23,7 @@ public sealed class FunctionContext
         MemoryLimitInMB = meta.GetProperty("memoryLimitInMB").GetInt32();
         ClientContext = meta.TryGetProperty("clientContext", out var c) ? c.GetString() : null;
         Environment = meta.GetProperty("environment").EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString()!);
-        _deadlineMs = (long)meta.GetProperty("deadlineMs").GetDouble();
+        _timeout = TimeSpan.FromSeconds(meta.GetProperty("timeoutSeconds").GetInt64());
     }
 
     /// <summary>The function name.</summary>
@@ -55,8 +57,14 @@ public sealed class FunctionContext
     public IReadOnlyDictionary<string, string> Environment { get; }
 
     /// <summary>The time left before the function's timeout.</summary>
-    public TimeSpan RemainingTime =>
-        TimeSpan.FromMilliseconds(Math.Max(0, _deadlineMs - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+    public TimeSpan RemainingTime
+    {
+        get
+        {
+            var left = _timeout - Stopwatch.GetElapsedTime(_started);
+            return left > TimeSpan.Zero ? left : TimeSpan.Zero;
+        }
+    }
 
     /// <summary>Appends a line to the invocation log that Invoke returns with LogType Tail.</summary>
     public void Log(string message)

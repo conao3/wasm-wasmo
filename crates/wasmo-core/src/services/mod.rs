@@ -20,7 +20,8 @@ pub mod ssm;
 pub mod stepfunctions;
 pub mod sts;
 
-pub fn all() -> Vec<Box<dyn Service>> {
+/// Every service except Lambda, which `registry::Services` holds by its own type.
+pub(crate) fn others() -> Vec<Box<dyn Service>> {
     let dynamo = dynamodb::Regions::default();
     vec![
         Box::new(sts::Sts),
@@ -38,7 +39,6 @@ pub fn all() -> Vec<Box<dyn Service>> {
         Box::new(logs::Logs::default()),
         Box::new(cloudwatch::CloudWatch::default()),
         Box::new(iam::Iam::default()),
-        Box::new(lambda::Lambda::default()),
         Box::new(stepfunctions::StepFunctions::default()),
         Box::new(apigateway::ApiGateway::default()),
         Box::new(apigatewayv2::ApiGatewayV2::default()),

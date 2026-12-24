@@ -236,6 +236,10 @@ impl DynamoDb {
 }
 
 impl Service for DynamoDb {
+    fn name(&self) -> &'static str {
+        "dynamodb"
+    }
+
     fn signing_name(&self) -> &'static str {
         "dynamodb"
     }

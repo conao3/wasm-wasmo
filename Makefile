@@ -5,7 +5,7 @@ JS_DEPS := js/node_modules/.package-lock.json
 RUBY_DEPS := ruby/vendor/bundle/.installed
 DIST := dist
 
-.PHONY: all wasm test test-rust test-go test-js test-jvm test-dotnet test-python test-ruby dist dist-js dist-jvm dist-dotnet dist-python dist-ruby dist-go version check-version fmt lint
+.PHONY: all wasm test test-rust test-go test-js test-jvm test-dotnet test-python test-ruby dist dist-js dist-jvm dist-dotnet dist-python dist-ruby dist-go version check-version fmt lint audit formal
 
 all: test
 
@@ -49,6 +49,9 @@ test-python: wasm
 
 test-ruby: wasm $(RUBY_DEPS)
 	cd ruby && bundle exec rake test
+
+formal:
+	cd formal && lake build --wfail
 
 dist: dist-js dist-jvm dist-dotnet dist-python dist-ruby dist-go
 	cp $(WASM_SRC) $(DIST)/wasmo.wasm
@@ -96,12 +99,17 @@ fmt: $(JS_DEPS) $(RUBY_DEPS)
 lint: wasm $(JS_DEPS) $(RUBY_DEPS)
 	scripts/version.sh check
 	actionlint
+	scripts/check-actions.sh
 	shellcheck scripts/*.sh
 	cargo fmt --all -- --check
 	cargo clippy --workspace --all-targets -- -D warnings
+	cargo deny check bans licenses sources
 	cd go && test -z "$$(gofmt -l .)" && go vet ./...
 	cd js && npm run build && npm run typecheck && npm run format:check
 	cd jvm && mvn -B -q spotless:check test-compile
 	cd dotnet && dotnet format --verify-no-changes && dotnet build -c Release --no-incremental
 	cd python && ruff check . && ruff format --check .
 	cd ruby && bundle exec rubocop
+
+audit:
+	cargo deny check advisories

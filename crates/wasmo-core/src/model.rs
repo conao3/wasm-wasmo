@@ -4,6 +4,8 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::Value;
 
+use crate::protocol::Protocol;
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(untagged)]
 pub enum XmlNamespace {
@@ -144,12 +146,12 @@ pub struct Operation {
     pub errors: Vec<MemberRef>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Metadata {
-    pub protocol: String,
+    pub protocol: Protocol,
     #[serde(default)]
-    pub protocols: Vec<String>,
+    pub protocols: Vec<Protocol>,
     pub api_version: Option<String>,
     pub target_prefix: Option<String>,
     pub json_version: Option<String>,

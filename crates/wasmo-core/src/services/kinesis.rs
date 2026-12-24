@@ -965,6 +965,10 @@ fn call(region: &mut Region, ctx: &mut Ctx<'_>, operation: &str, input: &Value) 
 }
 
 impl Service for Kinesis {
+    fn name(&self) -> &'static str {
+        "kinesis"
+    }
+
     fn signing_name(&self) -> &'static str {
         "kinesis"
     }

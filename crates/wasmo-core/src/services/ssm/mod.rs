@@ -199,6 +199,10 @@ pub(crate) fn page<T>(
 }
 
 impl Service for Ssm {
+    fn name(&self) -> &'static str {
+        "ssm"
+    }
+
     fn signing_name(&self) -> &'static str {
         "ssm"
     }

@@ -4,6 +4,9 @@ use crate::wire::Request;
 pub const DEFAULT_ACCOUNT: &str = "000000000000";
 pub const DEFAULT_REGION: &str = "us-east-1";
 
+const TEMPORARY_KEY_PREFIX: &str = "ASIA";
+const TEMPORARY_KEY_SUFFIX: &str = "WSMO";
+
 const ENDPOINT_HOSTS: &[&str] = &["wasmo.local", "localhost"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -14,47 +17,86 @@ pub struct Route {
     pub target: Option<String>,
 }
 
+/// Scope of the credential a request was signed with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Credential {
+    account: String,
+    region: String,
+    service: String,
+}
+
 impl Route {
     pub fn from_request(req: &Request) -> Self {
-        let scope = req
+        let query = parse_query(&req.query);
+        let param = |name: &str| query.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+        let credential = req
             .header("authorization")
             .and_then(|a| a.split_once("Credential=").map(|(_, c)| c))
-            .and_then(|c| credential_scope(c.split([',', ' ']).next()?))
+            .and_then(|c| sigv4_credential(c.split([',', ' ']).next()?))
+            .or_else(|| param("X-Amz-Credential").and_then(|c| sigv4_credential(c)))
             .or_else(|| {
-                parse_query(&req.query)
-                    .into_iter()
-                    .find(|(k, _)| k == "X-Amz-Credential")
-                    .and_then(|(_, c)| credential_scope(&c))
-            })
-            .or_else(|| is_sigv2(req).then(|| (DEFAULT_REGION.to_string(), "s3".to_string())));
+                // SigV2 (`Authorization: AWS key:sig`, or presigned with
+                // `AWSAccessKeyId`) is only used by S3.
+                req.header("authorization")
+                    .and_then(|a| a.strip_prefix("AWS "))
+                    .map(|a| a.split(':').next().unwrap_or_default())
+                    .or_else(|| param("AWSAccessKeyId").map(String::as_str))
+                    .map(|key| Credential {
+                        account: account_of_key(key).to_string(),
+                        region: DEFAULT_REGION.to_string(),
+                        service: "s3".to_string(),
+                    })
+            });
         let target = req.header("x-amz-target").map(str::to_string);
-        let service = scope.as_ref().map(|(_, service)| service.clone());
-        Self {
-            service,
-            region: scope.map_or_else(|| DEFAULT_REGION.to_string(), |(region, _)| region),
-            account: DEFAULT_ACCOUNT.to_string(),
-            target,
+        match credential {
+            Some(c) => Self {
+                service: Some(c.service),
+                region: c.region,
+                account: c.account,
+                target,
+            },
+            None => Self {
+                service: None,
+                region: DEFAULT_REGION.to_string(),
+                account: DEFAULT_ACCOUNT.to_string(),
+                target,
+            },
         }
     }
 }
 
-/// SigV2 (presigned `AWSAccessKeyId` + `Signature`, or `Authorization: AWS key:sig`)
-/// is only used by S3.
-fn is_sigv2(req: &Request) -> bool {
-    req.header("authorization")
-        .is_some_and(|a| a.starts_with("AWS "))
-        || parse_query(&req.query)
-            .iter()
-            .any(|(k, _)| k == "AWSAccessKeyId")
+/// The account an access key id belongs to: a 12-digit key names its account,
+/// and a temporary key from the emulated STS carries the account it was issued
+/// for. Every other key belongs to the default account.
+pub fn account_of_key(key: &str) -> &str {
+    let candidate = key
+        .strip_prefix(TEMPORARY_KEY_PREFIX)
+        .and_then(|k| k.strip_suffix(TEMPORARY_KEY_SUFFIX))
+        .unwrap_or(key);
+    if candidate.len() == 12 && candidate.bytes().all(|b| b.is_ascii_digit()) {
+        candidate
+    } else {
+        DEFAULT_ACCOUNT
+    }
 }
 
-fn credential_scope(credential: &str) -> Option<(String, String)> {
+/// The access key id of the temporary credentials STS issues for `account`.
+pub fn temporary_key(account: &str) -> String {
+    format!("{TEMPORARY_KEY_PREFIX}{account}{TEMPORARY_KEY_SUFFIX}")
+}
+
+/// Reads `<key>/<date>/<region>/<service>/aws4_request`.
+fn sigv4_credential(credential: &str) -> Option<Credential> {
     let mut parts = credential.split('/');
-    let _key = parts.next()?;
+    let key = parts.next()?;
     let _date = parts.next()?;
     let region = parts.next()?;
     let service = parts.next()?;
-    Some((region.to_string(), service.to_string()))
+    Some(Credential {
+        account: account_of_key(key).to_string(),
+        region: region.to_string(),
+        service: service.to_string(),
+    })
 }
 
 /// Splits a virtual-hosted-style S3 host (`<bucket>.wasmo.local`,

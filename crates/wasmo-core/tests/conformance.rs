@@ -16,6 +16,7 @@ use wasmo_core::codec::query::{self, Dialect};
 use wasmo_core::codec::rest::{self, BodyFormat, HttpRequest, HttpResponse};
 use wasmo_core::codec::{cbor, json};
 use wasmo_core::model::{Metadata, Operation, Registry};
+use wasmo_core::protocol::Protocol;
 use wasmo_core::xml::{self, Element};
 
 const FILES: &[&str] = &[
@@ -134,14 +135,18 @@ fn run_case(direction: &str, meta: &Metadata, reg: &Registry, case: &Value) -> R
             op.output.as_ref().map(|o| o.shape.as_str()),
         )
     };
-    let dialect = match meta.protocol.as_str() {
-        "query" => Dialect::Query,
-        "ec2" => Dialect::Ec2,
-        "json" => return run_json_case(direction, reg, &op, case),
-        "smithy-rpc-v2-cbor" => return run_cbor_case(direction, reg, meta, &op, case),
-        "rest-json" => return run_rest_case(direction, reg, meta, &op, case, BodyFormat::Json),
-        "rest-xml" => return run_rest_case(direction, reg, meta, &op, case, BodyFormat::Xml),
-        other => return Err(format!("protocol {other} not implemented")),
+    let dialect = match meta.protocol {
+        Protocol::Query => Dialect::Query,
+        Protocol::Ec2 => Dialect::Ec2,
+        Protocol::Json => return run_json_case(direction, reg, &op, case),
+        Protocol::RpcV2Cbor => return run_cbor_case(direction, reg, meta, &op, case),
+        Protocol::RestJson => {
+            return run_rest_case(direction, reg, meta, &op, case, BodyFormat::Json);
+        }
+        Protocol::RestXml => {
+            return run_rest_case(direction, reg, meta, &op, case, BodyFormat::Xml);
+        }
+        Protocol::AwsCbor => return Err("no model names aws-cbor".to_string()),
     };
     if direction == "input" {
         let shape = op.input.as_ref().map(|i| reg.shape(&i.shape));

@@ -1,16 +1,20 @@
 package io.github.conao3.wasmo;
 
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 
 /** The invocation a {@link FunctionHandler} runs, as the Lambda context object describes it. */
 public final class FunctionContext {
     private final Map<String, Object> meta;
     private final Map<String, String> environment;
+    private final long deadlineNanos;
     private final StringBuilder log = new StringBuilder();
 
     @SuppressWarnings("unchecked")
     FunctionContext(Map<String, Object> meta) {
         this.meta = meta;
+        var timeout = ((Number) meta.get("timeoutSeconds")).longValue();
+        this.deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(timeout);
         this.environment = Map.copyOf((Map<String, String>) meta.get("environment"));
     }
 
@@ -55,8 +59,7 @@ public final class FunctionContext {
     }
 
     public int getRemainingTimeInMillis() {
-        var deadline = ((Number) meta.get("deadlineMs")).longValue();
-        return (int) Math.max(0, deadline - System.currentTimeMillis());
+        return (int) Math.max(0, TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
     }
 
     /** The function's environment variables and the ones Lambda sets ({@code AWS_REGION}, ...). */

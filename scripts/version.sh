@@ -15,6 +15,7 @@ current() {
   echo "jvm/pom.xml $(sed -n 's|^  <version>\(.*\)</version>$|\1|p' jvm/pom.xml)"
   echo "dotnet/src/Wasmo/Wasmo.csproj $(sed -n 's|^ *<Version>\(.*\)</Version>$|\1|p' dotnet/src/Wasmo/Wasmo.csproj)"
   echo "python/pyproject.toml $(sed -n 's/^version = "\(.*\)"$/\1/p' python/pyproject.toml)"
+  echo "python/uv.lock $(sed -n '/^name = "wasmo"$/{n;s/^version = "\(.*\)"/\1/p}' python/uv.lock)"
   echo "ruby/wasmo.gemspec $(sed -n 's/^  spec.version = "\(.*\)"$/\1/p' ruby/wasmo.gemspec)"
   echo "ruby/Gemfile.lock $(sed -n 's/^    wasmo (\(.*\))$/\1/p' ruby/Gemfile.lock)"
   echo "README.md $(sed -n 's|.*<artifactId>wasmo</artifactId><version>\([^<]*\)</version>.*|\1|p' README.md)"
@@ -31,6 +32,7 @@ case "${1:-}" in
     sed -i 's|^  <version>.*</version>$|  <version>'"$version"'</version>|' jvm/pom.xml
     sed -i 's|^\( *\)<Version>.*</Version>$|\1<Version>'"$version"'</Version>|' dotnet/src/Wasmo/Wasmo.csproj
     sed -i 's/^version = ".*"$/version = "'"$version"'"/' python/pyproject.toml
+    sed -i '/^name = "wasmo"$/{n;s/^version = ".*"/version = "'"$version"'"/}' python/uv.lock
     sed -i 's/^  spec.version = ".*"$/  spec.version = "'"$version"'"/' ruby/wasmo.gemspec
     sed -i 's/^    wasmo (.*)$/    wasmo ('"$version"')/' ruby/Gemfile.lock
     sed -i 's|\(<artifactId>wasmo</artifactId><version>\)[^<]*\(</version>\)|\1'"$version"'\2|' README.md

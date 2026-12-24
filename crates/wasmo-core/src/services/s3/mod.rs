@@ -148,6 +148,10 @@ pub fn put(out: &mut Map<String, Value>, key: &str, value: Option<impl Into<Valu
 }
 
 impl Service for S3 {
+    fn name(&self) -> &'static str {
+        "s3"
+    }
+
     fn signing_name(&self) -> &'static str {
         "s3"
     }

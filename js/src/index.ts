@@ -54,7 +54,23 @@ export interface WasmoMock {
   readonly clientConfig: WasmoClientConfig;
   /** Binds a handler to every invocation of the Lambda function with this name. */
   registerFunction(name: string, handler: FunctionHandler): void;
+  /**
+   * Sends a raw HTTP request, such as an `execute-api` call or a presigned URL, to this mock. It
+   * takes the arguments of the global `fetch`. A URL given as a string reaches the mock as written.
+   */
+  fetch(input: string | URL | Request, init?: RequestInit): Promise<Response>;
+  /**
+   * Drops all state and returns the clock to the wall clock. Existing clients and registered
+   * functions keep working against the empty state.
+   */
   reset(): void;
+  /**
+   * Moves the mock's clock by `ms` milliseconds, so visibility timeouts, TTLs, and everything else
+   * that depends on time pass without waiting. The clock keeps ticking from there.
+   */
+  advance(ms: number): void;
+  /** Sets the mock's clock to a `Date` or epoch milliseconds, from where it keeps ticking. */
+  setTime(time: Date | number): void;
   close(): void;
 }
 
@@ -77,7 +93,7 @@ interface InvocationMeta {
   functionVersion: string;
   invokedFunctionArn: string;
   memoryLimitInMB: number;
-  deadlineMs: number;
+  timeoutSeconds: number;
   awsRequestId: string;
   logGroupName: string;
   logStreamName: string;
@@ -114,13 +130,13 @@ function compile(): Promise<WebAssembly.Module> {
   return compiled;
 }
 
-function instantiate(module: WebAssembly.Module, queue: Queue): Exports {
+function instantiate(module: WebAssembly.Module, queue: Queue, now: () => number): Exports {
   let memory: WebAssembly.Memory | undefined;
   const copy = (ptr: number, len: number) =>
     new Uint8Array(memory!.buffer, ptr >>> 0, len >>> 0).slice();
   const instance = new WebAssembly.Instance(module, {
     wasmo: {
-      now_ms: () => Date.now(),
+      now_ms: now,
       random_fill: (ptr: number, len: number) => {
         const view = new Uint8Array(memory!.buffer, ptr >>> 0, len >>> 0);
         for (let off = 0; off < view.length; off += 65536) {
@@ -137,6 +153,9 @@ function instantiate(module: WebAssembly.Module, queue: Queue): Exports {
   memory = exports.memory;
   return exports;
 }
+
+/** Statuses the `Response` constructor accepts only without a body. */
+const NULL_BODY_STATUSES = new Set([101, 103, 204, 205, 304]);
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -334,6 +353,7 @@ async function run(
   const empty = new Uint8Array(0);
   if (!handler) return [{ id: meta.id, registered: false }, empty];
   const lines: string[] = [];
+  const deadline = performance.now() + meta.timeoutSeconds * 1000;
   const context: FunctionContext = {
     functionName: meta.functionName,
     functionVersion: meta.functionVersion,
@@ -345,7 +365,7 @@ async function run(
     invocationType: meta.invocationType,
     clientContext: parseClientContext(meta.clientContext),
     environment: meta.environment,
-    getRemainingTimeInMillis: () => Math.max(0, meta.deadlineMs - Date.now()),
+    getRemainingTimeInMillis: () => Math.max(0, Math.floor(deadline - performance.now())),
     log: (...args) => lines.push(format(...args)),
   };
   const log = () => lines.map((l) => `${l}\n`).join("");
@@ -369,6 +389,7 @@ export function mockAws(): WasmoMock {
   let instance: InstanceState | undefined;
   let closed = false;
   let generation = 0;
+  let clockOffset = 0;
   const queue: Queue = { current: undefined };
   const handlers = new Map<string, FunctionHandler>();
   compile().catch(() => {});
@@ -378,8 +399,132 @@ export function mockAws(): WasmoMock {
     if (instance) return instance;
     const module = await compile();
     if (closed) throw new Error("wasmo: mock is closed");
-    instance ??= { exports: instantiate(module, queue), generation };
+    instance ??= {
+      exports: instantiate(module, queue, () => Date.now() + clockOffset),
+      generation,
+    };
     return instance;
+  }
+
+  /**
+   * Runs one request and every Lambda invocation the module announces for it, until the response
+   * no longer waits for one.
+   */
+  async function exchange(
+    meta: Uint8Array,
+    body: Uint8Array,
+    signal: { aborted: boolean; reason?: unknown } | undefined,
+  ): Promise<DecodedFrame> {
+    const state = await instanceFor();
+    const gen = state.generation;
+    if (signal?.aborted) throw abortError(signal);
+    const pending: Invocation[] = [];
+    const call = (
+      fn: Exports["wasmo_handle"],
+      m: Uint8Array,
+      b: Uint8Array,
+      q: Invocation[] = pending,
+    ) => {
+      queue.current = q;
+      try {
+        return roundtrip(state, fn, m, b);
+      } finally {
+        queue.current = undefined;
+      }
+    };
+    const checkAlive = () => {
+      if (closed) throw new Error("wasmo: mock is closed");
+      if (generation !== gen || instance !== state) {
+        throw new Error("wasmo: mock was reset during invocation");
+      }
+    };
+    let decoded = decodeFrame(call(state.exports.wasmo_handle, meta, body)!);
+    let awaiting = decoded.res.await ?? "";
+    let completed = false;
+    let active: Invocation | undefined;
+    const empty = new Uint8Array(0);
+    try {
+      while (pending.length > 0) {
+        if (signal?.aborted) throw abortError(signal);
+        active = pending.shift()!;
+        const [resObj, payload] = await run(handlers, active);
+        active = undefined;
+        checkAlive();
+        if (signal?.aborted) throw abortError(signal);
+        resObj.await = awaiting;
+        const answer = call(
+          state.exports.wasmo_complete,
+          encoder.encode(JSON.stringify(resObj)),
+          payload,
+        );
+        if (answer) {
+          decoded = decodeFrame(answer);
+          awaiting = decoded.res.await ?? "";
+        }
+      }
+      if (awaiting !== "") {
+        checkAlive();
+        const answer = call(
+          state.exports.wasmo_complete,
+          encoder.encode(JSON.stringify({ await: awaiting, cancelAwait: awaiting })),
+          empty,
+        );
+        completed = true;
+        if (answer) {
+          decoded = decodeFrame(answer);
+          awaiting = decoded.res.await ?? "";
+        }
+        if (awaiting !== "") {
+          throw new Error(`wasmo: invocation ${awaiting} was never answered`);
+        }
+      }
+      completed = true;
+    } finally {
+      if (
+        !completed &&
+        !closed &&
+        generation === gen &&
+        instance === state &&
+        state.poisoned === undefined
+      ) {
+        const ignored: Invocation[] = [];
+        const failInv = (inv: Invocation) => {
+          try {
+            const im = JSON.parse(decoder.decode(inv.meta)) as { id?: string };
+            if (!im.id) return;
+            call(
+              state.exports.wasmo_complete,
+              encoder.encode(
+                JSON.stringify({
+                  id: im.id,
+                  await: "",
+                  error: { type: "AbortError", message: "invocation aborted" },
+                }),
+              ),
+              empty,
+              ignored,
+            );
+          } catch {
+            // ignore secondary errors during abort cleanup
+          }
+        };
+        if (active) failInv(active);
+        while (pending.length > 0) failInv(pending.shift()!);
+        if (awaiting !== "") {
+          try {
+            call(
+              state.exports.wasmo_complete,
+              encoder.encode(JSON.stringify({ await: "", cancelAwait: awaiting })),
+              empty,
+              ignored,
+            );
+          } catch {
+            // ignore secondary errors during abort cleanup
+          }
+        }
+      }
+    }
+    return decoded;
   }
 
   const requestHandler: WasmoRequestHandler = {
@@ -404,115 +549,7 @@ export function mockAws(): WasmoMock {
       const meta = encoder.encode(
         JSON.stringify({ method: request.method, url: requestUrl(request), headers }),
       );
-      const state = await instanceFor();
-      const gen = state.generation;
-      if (signal?.aborted) throw abortError(signal as { reason?: unknown });
-      const pending: Invocation[] = [];
-      const call = (
-        fn: Exports["wasmo_handle"],
-        m: Uint8Array,
-        b: Uint8Array,
-        q: Invocation[] = pending,
-      ) => {
-        queue.current = q;
-        try {
-          return roundtrip(state, fn, m, b);
-        } finally {
-          queue.current = undefined;
-        }
-      };
-      const checkAlive = () => {
-        if (closed) throw new Error("wasmo: mock is closed");
-        if (generation !== gen || instance !== state) {
-          throw new Error("wasmo: mock was reset during invocation");
-        }
-      };
-      let decoded = decodeFrame(call(state.exports.wasmo_handle, meta, body)!);
-      let awaiting = decoded.res.await ?? "";
-      let completed = false;
-      let active: Invocation | undefined;
-      const empty = new Uint8Array(0);
-      try {
-        while (pending.length > 0) {
-          if (signal?.aborted) throw abortError(signal as { reason?: unknown });
-          active = pending.shift()!;
-          const [resObj, payload] = await run(handlers, active);
-          active = undefined;
-          checkAlive();
-          if (signal?.aborted) throw abortError(signal as { reason?: unknown });
-          resObj.await = awaiting;
-          const answer = call(
-            state.exports.wasmo_complete,
-            encoder.encode(JSON.stringify(resObj)),
-            payload,
-          );
-          if (answer) {
-            decoded = decodeFrame(answer);
-            awaiting = decoded.res.await ?? "";
-          }
-        }
-        if (awaiting !== "") {
-          checkAlive();
-          const answer = call(
-            state.exports.wasmo_complete,
-            encoder.encode(JSON.stringify({ await: awaiting, cancelAwait: awaiting })),
-            empty,
-          );
-          completed = true;
-          if (answer) {
-            decoded = decodeFrame(answer);
-            awaiting = decoded.res.await ?? "";
-          }
-          if (awaiting !== "") {
-            throw new Error(`wasmo: invocation ${awaiting} was never answered`);
-          }
-        }
-        completed = true;
-      } finally {
-        if (
-          !completed &&
-          !closed &&
-          generation === gen &&
-          instance === state &&
-          state.poisoned === undefined
-        ) {
-          const ignored: Invocation[] = [];
-          const failInv = (inv: Invocation) => {
-            try {
-              const im = JSON.parse(decoder.decode(inv.meta)) as { id?: string };
-              if (!im.id) return;
-              call(
-                state.exports.wasmo_complete,
-                encoder.encode(
-                  JSON.stringify({
-                    id: im.id,
-                    await: "",
-                    error: { type: "AbortError", message: "invocation aborted" },
-                  }),
-                ),
-                empty,
-                ignored,
-              );
-            } catch {
-              // ignore secondary errors during abort cleanup
-            }
-          };
-          if (active) failInv(active);
-          while (pending.length > 0) failInv(pending.shift()!);
-          if (awaiting !== "") {
-            try {
-              call(
-                state.exports.wasmo_complete,
-                encoder.encode(JSON.stringify({ await: "", cancelAwait: awaiting })),
-                empty,
-                ignored,
-              );
-            } catch {
-              // ignore secondary errors during abort cleanup
-            }
-          }
-        }
-      }
+      const decoded = await exchange(meta, body, signal);
       const resHeaders: HeaderBag = {};
       for (const [k, v] of decoded.res.headers) {
         const name = k.toLowerCase();
@@ -532,6 +569,28 @@ export function mockAws(): WasmoMock {
     },
   };
 
+  async function rawFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+    const request = new Request(input, init);
+    // Request normalizes the URL (dot segments, escapes), which would change S3 keys.
+    const url = typeof input === "string" ? input : request.url;
+    const headers = [...request.headers];
+    if (!request.headers.has("host")) headers.push(["host", new URL(request.url).host]);
+    const body = new Uint8Array(await request.arrayBuffer());
+    const meta = encoder.encode(JSON.stringify({ method: request.method, url, headers }));
+    const decoded = await exchange(meta, body, request.signal);
+    const { status } = decoded.res;
+    return new Response(NULL_BODY_STATUSES.has(status) ? null : decoded.body.slice(), {
+      status,
+      headers: decoded.res.headers,
+    });
+  }
+
+  function moveClock(offset: number): void {
+    if (closed) throw new Error("wasmo: mock is closed");
+    if (!Number.isFinite(offset)) throw new RangeError("wasmo: time must be finite");
+    clockOffset = offset;
+  }
+
   return {
     clientConfig: {
       endpoint,
@@ -539,6 +598,7 @@ export function mockAws(): WasmoMock {
       credentials: { accessKeyId: "test", secretAccessKey: "test" },
       requestHandler,
     },
+    fetch: rawFetch,
     registerFunction(name, handler) {
       handlers.set(name, handler);
     },
@@ -546,6 +606,13 @@ export function mockAws(): WasmoMock {
       if (closed) throw new Error("wasmo: mock is closed");
       generation += 1;
       instance = undefined;
+      clockOffset = 0;
+    },
+    advance(ms) {
+      moveClock(clockOffset + ms);
+    },
+    setTime(time) {
+      moveClock(Number(time) - Date.now());
     },
     close() {
       closed = true;

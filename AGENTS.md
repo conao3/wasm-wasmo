@@ -4,7 +4,7 @@ Contributor and coding-agent guide for `conao3/wasm-wasmo`. Keep all source code
 
 ## Environment and Verification Commands
 
-All toolchains (Rust with `wasm32-unknown-unknown`, Go, Node.js 22, Bun, JDK 17 + Maven, .NET 8 SDK, Python 3 + boto3/pytest/wasmtime/ruff, Ruby 3 + Bundler/RuboCop, `actionlint`, `shellcheck`, `jq`) are provided by the Nix dev shell:
+All toolchains (Rust with `wasm32-unknown-unknown`, Go, Node.js 22, Bun, JDK 17 + Maven, .NET 8 SDK, Python 3 + boto3/pytest/wasmtime/ruff, Ruby 3 + Bundler/RuboCop, `actionlint`, `shellcheck`, `jq`, `cargo-deny`, `uv`, Lean 4) are provided by the Nix dev shell:
 
 ```sh
 nix develop --command make lint
@@ -21,9 +21,14 @@ Individual `Makefile` targets:
 - `make test-dotnet`: runs `make wasm` and `cd dotnet && dotnet test -c Release`.
 - `make test-python`: runs `make wasm` and `cd python && python -m pytest`.
 - `make test-ruby`: runs `make wasm` and `cd ruby && bundle exec rake test`.
+- `make lint`: includes `scripts/check-actions.sh` (every action pinned to a commit and equal to `.github/workflows/actions.lock`) and `cargo deny check bans licenses sources` (`deny.toml`).
+- `make audit`: runs `cargo deny check advisories`, which downloads the RustSec database.
+- `make formal`: builds the Lean proofs in `formal/`. When you change `page_bounds`, `paginate_slice`, the `codec/time.rs` splitting, the CIDR masks in `services/pattern.rs`, or `waiters.rs`, update the matching file (see `formal/README.md`).
 - `make fmt`: formats all 7 codebases (`cargo fmt`, `gofmt`, `prettier`, `spotless:apply`, `dotnet format`, `ruff`, `rubocop -a`).
 - `make check-version` / `make version`: runs `scripts/version.sh check` or `scripts/version.sh set`.
 - `make dist` (and `dist-js`, `dist-jvm`, `dist-dotnet`, `dist-python`, `dist-ruby`, `dist-go`): packs release artifacts and `dist/SHA256SUMS`.
+
+`nix build` builds the module and `nix flake check` runs the Rust tests and the proofs. `rust-toolchain.toml` is the single place for the Rust toolchain version; keep `rust-version` in `Cargo.toml` equal to its minor version.
 
 `WASMO_WASM=/abs/path/to/wasmo.wasm` overrides the WebAssembly binary source in `make wasm`, `make test-*`, and `make dist-*` so adapter tests can run against a prebuilt `.wasm` without invoking Cargo.
 
@@ -52,7 +57,7 @@ When a fix makes a previously gapped case pass, delete that ID from `*-gaps.txt`
 `crates/wasmo-wasm/src/lib.rs` defines the sole boundary between `wasmo-core` and all 6 language adapters:
 
 - **Host imports (`"wasmo"` module)**:
-  - `now_ms() -> f64`: wall-clock epoch milliseconds.
+  - `now_ms() -> f64`: epoch milliseconds on the mock's clock, which is the wall clock plus the offset the adapter keeps for `advance` / `setTime`. A reset sets the offset to 0.
   - `random_fill(ptr: u32, len: u32)`: fills guest memory `[ptr..ptr+len]` with random bytes.
   - `invoke(meta_ptr: u32, meta_len: u32, payload_ptr: u32, payload_len: u32)`: announces a Lambda invocation. Both buffers remain owned by the guest and are freed when `invoke` returns; the host must copy `meta` and `payload` immediately and **must never re-enter** `wasmo_handle`, `wasmo_complete`, `wasmo_alloc`, or `wasmo_free` from inside `invoke`.
 - **Guest exports**:
@@ -63,16 +68,21 @@ When a fix makes a previously gapped case pass, delete that ID from `*-gaps.txt`
   - **Two-step input allocation**: if `put(meta)` succeeds and `put(body)` fails, the adapter must call `wasmo_free(meta_ptr, meta.len)` before propagating the error.
   - **Trap poisoning**: `wasmo-wasm` compiles with `panic = "abort"` and borrows `EMULATOR` via `try_borrow_mut()`. If a Wasm trap ever occurs, the adapter records a `poisoned` error on that instance and rejects subsequent calls on it cleanly.
   - **Await token correlation (`await` / `cancelAwait`)**: when a response frame's JSON header contains `{"await": "<token>"}`, the adapter passes `"await": "<token>"` on each `wasmo_complete` call so concurrent completions on a shared `Mock` never wake another caller's waiter. If a handler loop aborts early (cancellation, mid-handler `reset`/`close`, or exhausted queue), the adapter sends `"cancelAwait": "<token>"` (when the instance is still live) to release orphaned waiters in `Emulator`.
+  - **Same controls everywhere**: every adapter has reset, advance, and set-time with the same semantics. A reset swaps the instance, clears the poisoned error, keeps registered handlers, and makes in-flight requests fail with `reset during invocation`; all controls fail on a closed mock.
+  - **Handler deadlines**: the remaining time a handler sees is `timeoutSeconds` counted from its start on the wall clock, because `deadlineMs` is on the mock's clock.
   - **Handler exceptions**: adapters must catch test-framework assertion failures as well as standard exceptions (`Throwable` in Java, `BaseException` in Python, `Exception` in Ruby, `recover()` in Go), reporting them to `wasmo_complete` as function errors before re-raising fatal VM/signal exits so SQS/stream event source mappings never wedge `in_flight`.
 
 ## Adding a New Emulated Service
 
 1. Add the upstream service model JSON to `vendor/aws-models/<service>.json` and record its source in `vendor/PROVENANCE.md`.
 2. Add `"<service>"` to `MODELS` in `crates/wasmo-core/build.rs` (build script strips documentation keys into `OUT_DIR/models`).
-3. Implement `crate::service::Service` under `crates/wasmo-core/src/services/<service>` and register the service in `services::all()` in `crates/wasmo-core/src/services/mod.rs`.
+3. Implement `crate::service::Service` (its `name()` is the service ID) under `crates/wasmo-core/src/services/<service>` and register the service in `services::others()` in `crates/wasmo-core/src/services/mod.rs`. Services are looked up through `registry::Services` by name, signing name, or ARN service; `protocol::Protocol` selects the codec.
 4. Add Rust integration tests in `crates/wasmo-core/tests/<service>.rs`, update `conformance` / `parity` lists if needed, and add at least one end-to-end SDK test in each of the 6 language adapters (`go/`, `js/test/`, `jvm/src/test/`, `dotnet/test/Wasmo.Tests/`, `python/tests/`, `ruby/test/`).
 
 ## Versioning and Generated Artifacts
 
-- `VERSION` is the single version file. Always update package manifests via `scripts/version.sh set` (`make version`) and verify with `scripts/version.sh check` (`Cargo.toml`, `Cargo.lock`, `js/package.json`, `js/package-lock.json`, `jvm/pom.xml`, `dotnet/src/Wasmo/Wasmo.csproj`, `python/pyproject.toml`, `ruby/wasmo.gemspec`, `ruby/Gemfile.lock`, and the Maven `<version>` snippet in `README.md`).
+- `VERSION` is the single version file. Always update package manifests via `scripts/version.sh set` (`make version`) and verify with `scripts/version.sh check` (`Cargo.toml`, `Cargo.lock`, `js/package.json`, `js/package-lock.json`, `jvm/pom.xml`, `dotnet/src/Wasmo/Wasmo.csproj`, `python/pyproject.toml`, `python/uv.lock`, `ruby/wasmo.gemspec`, `ruby/Gemfile.lock`, and the Maven `<version>` snippet in `README.md`).
 - **Never commit `wasmo.wasm` or `dist/`**: all `*/wasmo.wasm` paths are gitignored build outputs (`scripts/go-release.sh` embeds `go/wasmo.wasm` exclusively on detached `go/v<VERSION>` release commits).
+- **Package names**: every package is named `wasmo` in lowercase, except the NuGet package and .NET namespace `Wasmo`, which follow the PascalCase convention of .NET.
+- **Actions**: write `uses: owner/repo@<commit> # vX.Y.Z`. After changing one, run `gh actions-lock` to regenerate `.github/workflows/actions.lock`, then `scripts/check-actions.sh`.
+- **Python test dependencies**: `python/uv.lock` pins them for CI. Run `cd python && uv lock` after changing `python/pyproject.toml`.

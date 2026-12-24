@@ -8,6 +8,25 @@ require "uri"
 require "wasmtime"
 
 module Wasmo
+  # The wall clock plus an offset, in epoch seconds.
+  class Clock
+    def initialize
+      @offset = 0.0
+    end
+
+    def advance(seconds)
+      @offset += seconds
+    end
+
+    def set(epoch)
+      @offset = epoch - Process.clock_gettime(Process::CLOCK_REALTIME)
+    end
+
+    def now_ms
+      (Process.clock_gettime(Process::CLOCK_REALTIME) + @offset) * 1000
+    end
+  end
+
   # The compiled module and host imports, shared by every mock in the process.
   # The machine code is cached under Gem.cache_home/wasmo, so only the first
   # process after an upgrade pays for compilation.
@@ -31,6 +50,14 @@ module Wasmo
         mod = Wasmtime::Module.new(engine, bytes)
         store_cache(path, mod.serialize)
         mod
+      end
+
+      # Lets the host functions reach the calling request's queue and clock.
+      def with_host(pending, clock)
+        Thread.current[:wasmo_host] = [pending, clock]
+        yield
+      ensure
+        Thread.current[:wasmo_host] = nil
       end
 
       private
@@ -89,7 +116,7 @@ module Wasmo
       def linker(engine)
         linker = Wasmtime::Linker.new(engine)
         linker.func_new("wasmo", "now_ms", [], [:f64]) do |_caller|
-          Process.clock_gettime(Process::CLOCK_REALTIME, :float_millisecond)
+          Thread.current[:wasmo_host].last.now_ms
         end
         linker.func_new("wasmo", "random_fill", %i[i32 i32], []) do |caller, ptr, len|
           caller.export("memory").to_memory.write(ptr & 0xffff_ffff, SecureRandom.bytes(len & 0xffff_ffff))
@@ -101,7 +128,7 @@ module Wasmo
       def define_invoke(linker)
         linker.func_new("wasmo", "invoke", %i[i32 i32 i32 i32],
                         []) do |caller, meta_ptr, meta_len, payload_ptr, payload_len|
-          pending = Thread.current[:wasmo_pending] or raise Error, "wasmo: invoke outside a request"
+          pending = Thread.current[:wasmo_host]&.first or raise Error, "wasmo: invoke outside a request"
           memory = caller.export("memory").to_memory
           pending << [memory.read(meta_ptr & 0xffff_ffff, meta_len),
                       memory.read(payload_ptr & 0xffff_ffff, payload_len)]
@@ -191,7 +218,8 @@ module Wasmo
   # One WebAssembly instance. Calls are serialized because a wasm instance is
   # not reentrant.
   class Instance
-    def initialize
+    def initialize(clock)
+      @clock = clock
       @lock = Mutex.new
       @poisoned = nil
       @close_error = nil
@@ -257,7 +285,7 @@ module Wasmo
     end
 
     def invoke_func(func, args, pending)
-      res = with_pending(pending) { func.call(*args) } & 0xffff_ffff_ffff_ffff
+      res = Runtime.with_host(pending, @clock) { func.call(*args) } & 0xffff_ffff_ffff_ffff
       res.zero? ? nil : read_frame(res)
     rescue StandardError => e
       @poisoned ||= e
@@ -270,13 +298,6 @@ module Wasmo
       frame = @memory.read(ptr, len)
       @free.call(ptr, len)
       frame
-    end
-
-    def with_pending(pending)
-      Thread.current[:wasmo_pending] = pending
-      yield
-    ensure
-      Thread.current[:wasmo_pending] = nil
     end
 
     def put_pair(meta, body)
