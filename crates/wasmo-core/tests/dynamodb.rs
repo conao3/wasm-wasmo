@@ -20,6 +20,10 @@ impl Client {
     }
 
     fn send(&mut self, op: &str, body: Value) -> (u16, Value) {
+        self.send_to("DynamoDB_20120810", op, body)
+    }
+
+    fn send_to(&mut self, target: &str, op: &str, body: Value) -> (u16, Value) {
         let req = Request::from_meta(
             RequestMeta {
                 method: "POST".into(),
@@ -33,7 +37,7 @@ impl Client {
                         ),
                     ),
                     ("Content-Type".into(), "application/x-amz-json-1.0".into()),
-                    ("X-Amz-Target".into(), format!("DynamoDB_20120810.{op}")),
+                    ("X-Amz-Target".into(), format!("{target}.{op}")),
                 ],
             },
             serde_json::to_vec(&body).unwrap(),
@@ -48,11 +52,34 @@ impl Client {
         out
     }
 
+    fn streams(&mut self, op: &str, body: Value) -> Value {
+        let (status, out) = self.send_to("DynamoDBStreams_20120810", op, body);
+        assert_eq!(status, 200, "{op}: {out}");
+        out
+    }
+
     fn fail(&mut self, op: &str, body: Value) -> Value {
         let (status, out) = self.send(op, body);
         assert_eq!(status, 400, "{op} unexpectedly succeeded: {out}");
         out
     }
+}
+
+fn stream_records(c: &mut Client, arn: &str) -> Vec<Value> {
+    let ds = c.streams("DescribeStream", json!({ "StreamArn": arn }));
+    let it = c.streams(
+        "GetShardIterator",
+        json!({
+            "StreamArn": arn,
+            "ShardId": ds["StreamDescription"]["Shards"][0]["ShardId"],
+            "ShardIteratorType": "TRIM_HORIZON"
+        }),
+    );
+    let out = c.streams(
+        "GetRecords",
+        json!({ "ShardIterator": it["ShardIterator"] }),
+    );
+    out["Records"].as_array().unwrap().clone()
 }
 
 fn with_table() -> Client {
@@ -601,50 +628,94 @@ fn atomic_tags_stream_reenable_batch_duplicates_and_transact_idempotency() {
     );
     assert_eq!(mismatch["__type"], "IdempotentParameterMismatchException");
 
-    let streams_send = |emu: &mut Emulator<FixedEnv>, op: &str, body: Value| -> Value {
-        let req = Request::from_meta(
-            RequestMeta {
-                method: "POST".into(),
-                url: "http://wasmo.local/".into(),
-                headers: vec![
-                    (
-                        "Authorization".into(),
-                        "AWS4-HMAC-SHA256 Credential=test/20260101/us-east-1/dynamodb/aws4_request, SignedHeaders=host, Signature=x".into(),
-                    ),
-                    ("Content-Type".into(), "application/x-amz-json-1.0".into()),
-                    ("X-Amz-Target".into(), format!("DynamoDBStreams_20120810.{op}")),
-                ],
-            },
-            serde_json::to_vec(&body).unwrap(),
-        );
-        let res = emu.handle(&req);
-        assert_eq!(res.status, 200);
-        serde_json::from_slice(&res.body).unwrap()
-    };
-
     for s_arn in [&stream1, &stream2] {
-        let ds = streams_send(&mut c.emu, "DescribeStream", json!({ "StreamArn": s_arn }));
+        let ds = c.streams("DescribeStream", json!({ "StreamArn": s_arn }));
         assert_eq!(ds["StreamDescription"]["StreamStatus"], "ENABLED");
-        let shard = ds["StreamDescription"]["Shards"][0]["ShardId"]
-            .as_str()
-            .unwrap();
-        let it = streams_send(
-            &mut c.emu,
-            "GetShardIterator",
-            json!({
-                "StreamArn": s_arn,
-                "ShardId": shard,
-                "ShardIteratorType": "TRIM_HORIZON"
-            }),
-        )["ShardIterator"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let recs = streams_send(&mut c.emu, "GetRecords", json!({ "ShardIterator": it }));
-        assert_eq!(
-            recs["Records"].as_array().unwrap().len(),
-            2,
-            "{s_arn}: {recs}"
+        let records = stream_records(&mut c, s_arn);
+        assert_eq!(records.len(), 2, "{s_arn}: {records:?}");
+    }
+}
+
+#[test]
+fn stream_records_single_item_writes_and_ttl_expiry() {
+    let mut c = Client::new();
+    let created = c.ok(
+        "CreateTable",
+        json!({
+            "TableName": "feed",
+            "AttributeDefinitions": [{ "AttributeName": "id", "AttributeType": "N" }],
+            "KeySchema": [{ "AttributeName": "id", "KeyType": "HASH" }],
+            "BillingMode": "PAY_PER_REQUEST",
+            "StreamSpecification": { "StreamEnabled": true, "StreamViewType": "NEW_AND_OLD_IMAGES" }
+        }),
+    );
+    let arn = created["TableDescription"]["LatestStreamArn"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.ok(
+        "UpdateTimeToLive",
+        json!({ "TableName": "feed", "TimeToLiveSpecification": { "Enabled": true, "AttributeName": "exp" } }),
+    );
+    let put = |id: &str, v: &str| json!({ "TableName": "feed", "Item": { "id": { "N": id }, "v": { "S": v } } });
+    c.ok("PutItem", put("1", "a"));
+    c.ok("PutItem", put("2", "other"));
+    c.ok("PutItem", put("1.0", "a"));
+    c.ok("PutItem", put("1.0", "b"));
+    c.fail(
+        "PutItem",
+        json!({
+            "TableName": "feed",
+            "Item": { "id": { "N": "1" }, "v": { "S": "refused" } },
+            "ConditionExpression": "attribute_not_exists(id)"
+        }),
+    );
+    c.ok(
+        "UpdateItem",
+        json!({
+            "TableName": "feed",
+            "Key": { "id": { "N": "1" } },
+            "UpdateExpression": "SET v = :v",
+            "ExpressionAttributeValues": { ":v": { "S": "c" } }
+        }),
+    );
+    for _ in 0..2 {
+        c.ok(
+            "DeleteItem",
+            json!({ "TableName": "feed", "Key": { "id": { "N": "1" } } }),
         );
     }
+    c.ok(
+        "PutItem",
+        json!({ "TableName": "feed", "Item": { "id": { "N": "3" }, "exp": { "N": "1699999999" } } }),
+    );
+    let scan = c.ok("Scan", json!({ "TableName": "feed" }));
+    assert_eq!(scan["Count"], 1);
+
+    let records = stream_records(&mut c, &arn);
+    let seen: Vec<_> = records
+        .iter()
+        .map(|r| {
+            let d = &r["dynamodb"];
+            (
+                r["eventName"].as_str().unwrap(),
+                d["Keys"]["id"]["N"].as_str().unwrap(),
+                d["OldImage"]["v"]["S"].as_str(),
+                d["NewImage"]["v"]["S"].as_str(),
+                r.get("userIdentity").is_some_and(|u| !u.is_null()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("INSERT", "1", None, Some("a"), false),
+            ("INSERT", "2", None, Some("other"), false),
+            ("MODIFY", "1", Some("a"), Some("b"), false),
+            ("MODIFY", "1", Some("b"), Some("c"), false),
+            ("REMOVE", "1", Some("c"), None, false),
+            ("INSERT", "3", None, None, false),
+            ("REMOVE", "3", None, None, true),
+        ]
+    );
 }

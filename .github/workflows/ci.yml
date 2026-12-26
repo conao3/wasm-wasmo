@@ -21,12 +21,13 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             ~/go/pkg/mod
+            ~/.cache/go-build
             ~/.npm
             ~/.m2/repository
             ~/.nuget/packages
             ruby/vendor/bundle
             target
-          key: ${{ runner.os }}-${{ hashFiles('Cargo.lock', 'go/go.sum', 'js/package-lock.json', 'jvm/pom.xml', 'dotnet/**/*.csproj', 'ruby/Gemfile.lock', 'ruby/wasmo.gemspec', 'flake.lock') }}
+          key: ${{ runner.os }}-go-build-${{ hashFiles('Cargo.lock', 'go/go.sum', 'js/package-lock.json', 'jvm/pom.xml', 'dotnet/**/*.csproj', 'ruby/Gemfile.lock', 'ruby/wasmo.gemspec', 'flake.lock') }}
       - run: bash scripts/check-actions.sh --strict
       - run: nix develop --command make lint
       - run: nix develop --command make audit

@@ -253,10 +253,11 @@ impl Service for DynamoDb {
         let region = regions
             .entry((ctx.account.clone(), ctx.region.clone()))
             .or_default();
-        let expiring = streams::snapshot(region, operation, true);
-        region.tick(ctx.now_ms());
+        let now = ctx.now_ms();
+        let expiring = streams::expiring(region, now / 1000.0);
+        region.tick(now);
         streams::record(region, ctx, expiring, true);
-        let before = streams::snapshot(region, operation, false);
+        let before = streams::snapshot(region, operation, &input);
         let result = dispatch(region, ctx, operation, &input);
         streams::sync(region, ctx);
         if result.is_ok() {

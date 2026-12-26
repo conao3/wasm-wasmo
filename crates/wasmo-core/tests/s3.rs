@@ -453,3 +453,154 @@ fn multipart_part_numbers_empty_part_get_and_version_common_prefixes() {
     assert!(!xml.contains("<Prefix>dir/</Prefix>"), "{xml}");
     assert!(xml.contains("<Prefix>z/</Prefix>"), "{xml}");
 }
+
+#[test]
+fn copy_of_a_multipart_object_is_a_single_part_object() {
+    let mut emu = emulator();
+    send(&mut emu, "PUT", "http://wasmo.local/copies", &[], b"");
+    let init = send(
+        &mut emu,
+        "POST",
+        "http://wasmo.local/copies/multi?uploads",
+        &[("x-amz-checksum-algorithm", "SHA256")],
+        b"",
+    );
+    let uid = common::xml_text(&text(&init), "UploadId");
+    let parts = [vec![b'a'; 5 * 1024 * 1024], b"tail".to_vec()];
+    let mut manifest = String::new();
+    for (i, part) in parts.iter().enumerate() {
+        let n = i + 1;
+        let res = send(
+            &mut emu,
+            "PUT",
+            &format!("http://wasmo.local/copies/multi?partNumber={n}&uploadId={uid}"),
+            &[("x-amz-sdk-checksum-algorithm", "SHA256")],
+            part,
+        );
+        let etag = header(&res, "etag").unwrap();
+        let sum = header(&res, "x-amz-checksum-sha256").unwrap();
+        manifest += &format!(
+            "<Part><PartNumber>{n}</PartNumber><ETag>{etag}</ETag><ChecksumSHA256>{sum}</ChecksumSHA256></Part>"
+        );
+    }
+    let done = send(
+        &mut emu,
+        "POST",
+        &format!("http://wasmo.local/copies/multi?uploadId={uid}"),
+        &[],
+        format!("<CompleteMultipartUpload>{manifest}</CompleteMultipartUpload>").as_bytes(),
+    );
+    assert_eq!(done.status, 200, "{}", text(&done));
+
+    let copied = send(
+        &mut emu,
+        "PUT",
+        "http://wasmo.local/copies/copy",
+        &[("x-amz-copy-source", "copies/multi")],
+        b"",
+    );
+    assert_eq!(copied.status, 200, "{}", text(&copied));
+    let whole = parts.concat();
+    send(
+        &mut emu,
+        "PUT",
+        "http://wasmo.local/copies/plain",
+        &[("x-amz-sdk-checksum-algorithm", "SHA256")],
+        &whole,
+    );
+    let mut head = |key: &str, query: &str| {
+        send(
+            &mut emu,
+            "HEAD",
+            &format!("http://wasmo.local/copies/{key}{query}"),
+            &[("x-amz-checksum-mode", "ENABLED")],
+            b"",
+        )
+    };
+    let (plain, copy) = (head("plain", ""), head("copy", ""));
+    for name in ["etag", "x-amz-checksum-sha256", "x-amz-checksum-type"] {
+        assert!(header(&plain, name).is_some(), "{name}");
+        assert_eq!(header(&copy, name), header(&plain, name), "{name}");
+    }
+    let part = head("copy", "?partNumber=1");
+    assert_eq!(header(&part, "x-amz-mp-parts-count"), Some("1"));
+    assert_eq!(
+        header(&part, "content-length"),
+        Some(whole.len().to_string().as_str())
+    );
+    assert!(header(&head("multi", ""), "etag").unwrap().contains("-2"));
+}
+
+#[test]
+fn copy_takes_object_lock_from_the_request_only() {
+    let mut emu = emulator();
+    send(
+        &mut emu,
+        "PUT",
+        "http://wasmo.local/locked",
+        &[("x-amz-bucket-object-lock-enabled", "true")],
+        b"",
+    );
+    send(&mut emu, "PUT", "http://wasmo.local/unlocked", &[], b"");
+    let lock = [
+        ("x-amz-object-lock-mode", "COMPLIANCE"),
+        (
+            "x-amz-object-lock-retain-until-date",
+            "2030-01-01T00:00:00Z",
+        ),
+    ];
+    let put = send(
+        &mut emu,
+        "PUT",
+        "http://wasmo.local/locked/source",
+        &lock,
+        b"x",
+    );
+    assert_eq!(put.status, 200, "{}", text(&put));
+
+    for directive in ["COPY", "REPLACE"] {
+        let mut headers = vec![
+            ("x-amz-copy-source", "locked/source"),
+            ("x-amz-metadata-directive", directive),
+        ];
+        let plain = send(
+            &mut emu,
+            "PUT",
+            "http://wasmo.local/unlocked/copy",
+            &headers,
+            b"",
+        );
+        assert_eq!(plain.status, 200, "{}", text(&plain));
+        let head = send(
+            &mut emu,
+            "HEAD",
+            "http://wasmo.local/unlocked/copy",
+            &[],
+            b"",
+        );
+        assert_eq!(header(&head, "x-amz-object-lock-mode"), None);
+        assert_eq!(header(&head, "x-amz-object-lock-retain-until-date"), None);
+
+        headers.extend(lock);
+        let refused = send(
+            &mut emu,
+            "PUT",
+            "http://wasmo.local/unlocked/copy",
+            &headers,
+            b"",
+        );
+        assert_eq!(refused.status, 400, "{directive}");
+        assert!(text(&refused).contains("<Code>InvalidRequest</Code>"));
+
+        let kept = send(
+            &mut emu,
+            "PUT",
+            "http://wasmo.local/locked/copy",
+            &headers,
+            b"",
+        );
+        assert_eq!(kept.status, 200, "{}", text(&kept));
+        let head = send(&mut emu, "HEAD", "http://wasmo.local/locked/copy", &[], b"");
+        assert_eq!(header(&head, "x-amz-object-lock-mode"), Some("COMPLIANCE"));
+    }
+}

@@ -10,7 +10,7 @@ import software.amazon.awssdk.services.dynamodb.model.KeyType;
 import software.amazon.awssdk.services.dynamodb.model.ScalarAttributeType;
 import software.amazon.awssdk.services.s3.S3Client;
 
-class LatencyTest {
+class LatencyBench {
     static final int WARMUP = 200;
     static final int RUNS = 500;
 

@@ -578,6 +578,7 @@ Tools come from the Nix dev shell.
 ```sh
 nix develop
 make test   # cargo test + build wasm + go test + node --test + bun test + mvn verify + dotnet test + pytest + rake test
+make bench  # adapter latency medians, not part of make test
 make lint   # VERSION check, actionlint, pinned actions, shellcheck, rustfmt, clippy, cargo-deny, gofmt, go vet, tsc, prettier, google-java-format, javac -Xlint, dotnet format, dotnet build (warnings as errors), ruff, rubocop
 make audit  # RustSec advisories for the Rust dependencies
 make formal # Lean proofs

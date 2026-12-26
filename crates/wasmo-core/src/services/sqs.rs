@@ -177,22 +177,30 @@ fn strings(v: &[Value]) -> Vec<String> {
         .collect()
 }
 
-fn paginate(items: Vec<String>, input: &Value) -> (Vec<String>, Option<String>) {
+fn paginate(items: Vec<String>, input: &Value) -> Result<(Vec<String>, Option<String>), AwsError> {
     let start = input
         .str_field("NextToken")
         .and_then(|t| STANDARD.decode(t).ok())
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
-    match input.i64_field("MaxResults") {
+    Ok(match input.i64_field("MaxResults") {
+        Some(max) if max < 1 => {
+            return Err(err(
+                "InvalidParameterValue",
+                format!(
+                    "Value {max} for parameter MaxResults is invalid. Reason: Must be between 1 and 1000, if provided."
+                ),
+            ));
+        }
         Some(max) => {
-            let lim = usize::try_from(max.max(0)).unwrap_or(usize::MAX);
+            let lim = usize::try_from(max).unwrap_or(usize::MAX);
             let (s, end) = crate::service::page_bounds(items.len(), start, lim);
             let next = (end < items.len()).then(|| STANDARD.encode(end.to_string()));
             (items[s..end].to_vec(), next)
         }
         None => (items.into_iter().skip(start).collect(), None),
-    }
+    })
 }
 
 fn batch_entries(input: &Value) -> Result<&[Value], AwsError> {
@@ -657,7 +665,7 @@ impl Service for Sqs {
                     .filter(|q| q.name.starts_with(&prefix))
                     .map(|q| q.url.clone())
                     .collect();
-                let (page, next) = paginate(urls, &input);
+                let (page, next) = paginate(urls, &input)?;
                 let mut out = json!({ "QueueUrls": page });
                 if let Some(t) = next {
                     out["NextToken"] = json!(t);
@@ -670,14 +678,12 @@ impl Service for Sqs {
                 json!({})
             }
             "SendMessage" => {
-                let mut queue = queue_mut(self.region(ctx), &input)?.clone();
-                let result = send_one(ctx, &mut queue, &input);
-                self.region(ctx).queues.insert(queue.name.clone(), queue);
-                result?
+                let queue = queue_mut(self.region(ctx), &input)?;
+                send_one(ctx, queue, &input)?
             }
             "SendMessageBatch" => {
                 let entries = batch_entries(&input)?.to_vec();
-                let mut queue = queue_mut(self.region(ctx), &input)?.clone();
+                let queue = queue_mut(self.region(ctx), &input)?;
                 let max_batch =
                     usize::try_from(queue.int_attr("MaximumMessageSize", 262_144).max(1))
                         .unwrap_or(262_144)
@@ -699,7 +705,7 @@ impl Service for Sqs {
                 }
                 let (mut ok, mut failed) = (Vec::new(), Vec::new());
                 for (i, e) in entries.iter().enumerate() {
-                    match send_one(ctx, &mut queue, e) {
+                    match send_one(ctx, queue, e) {
                         Ok(mut r) => {
                             r["Id"] = json!(entry_id(e, i));
                             ok.push(r);
@@ -709,7 +715,6 @@ impl Service for Sqs {
                         }
                     }
                 }
-                self.region(ctx).queues.insert(queue.name.clone(), queue);
                 json!({ "Successful": ok, "Failed": failed })
             }
             "ReceiveMessage" => {
@@ -722,9 +727,6 @@ impl Service for Sqs {
             "DeleteMessage" => {
                 let handle = input.require_str("ReceiptHandle")?;
                 let queue = queue_mut(self.region(ctx), &input)?;
-                if handle.is_empty() {
-                    return Err(invalid_receipt(handle));
-                }
                 let i = queue
                     .messages
                     .iter()
@@ -772,9 +774,6 @@ impl Service for Sqs {
                     ));
                 }
                 let queue = queue_mut(self.region(ctx), &input)?;
-                if handle.is_empty() {
-                    return Err(invalid_receipt(&handle));
-                }
                 let m = queue
                     .messages
                     .iter_mut()
@@ -955,7 +954,7 @@ impl Service for Sqs {
                     .filter(|q| q.redrive().is_some_and(|(_, a, _)| a == arn))
                     .map(|q| q.url.clone())
                     .collect();
-                let (page, next) = paginate(urls, &input);
+                let (page, next) = paginate(urls, &input)?;
                 let mut out = json!({ "queueUrls": page });
                 if let Some(t) = next {
                     out["NextToken"] = json!(t);
@@ -979,8 +978,16 @@ impl Service for Sqs {
                                 .find(|q| q.redrive().is_some_and(|(_, a, _)| a == source_arn))
                                 .map(|q| q.name.clone())
                         });
+                    if let Some(d) = &destination
+                        && !region.queues.contains_key(d)
+                    {
+                        return Err(err(
+                            "ResourceNotFoundException",
+                            "The resource that you specified for the DestinationArn parameter doesn't exist.",
+                        ));
+                    }
                     let mut moved = 0;
-                    if let Some(dest) = destination.filter(|d| region.queues.contains_key(d)) {
+                    if let Some(dest) = destination {
                         let messages = std::mem::take(
                             &mut region.queues.get_mut(&source).expect("source").messages,
                         );

@@ -106,10 +106,6 @@ impl Num {
         self.digits.is_empty()
     }
 
-    pub fn significant_digits(&self) -> usize {
-        self.digits.len()
-    }
-
     pub fn to_f64(&self) -> f64 {
         self.to_string().parse().unwrap_or(0.0)
     }

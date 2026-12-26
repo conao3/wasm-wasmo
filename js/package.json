@@ -51,6 +51,8 @@
     "typecheck": "tsc -p tsconfig.test.json",
     "test": "node --test test/*.test.ts",
     "test:bun": "bun test",
+    "bench": "node --test test/bench.ts",
+    "bench:bun": "bun test ./test/bench.ts",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "prepack": "tsc -p ."

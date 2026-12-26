@@ -4,8 +4,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 
-use super::attr::{Item, item_size, item_to_value};
-use super::{KeySchema, Pk, Region, Regions, table_arn};
+use super::attr::{Item, item_from_value, item_size, item_to_value};
+use super::{KeySchema, Pk, Region, Regions, Table, expired, table_arn};
 use crate::codec::AwsError;
 use crate::embedded_model;
 use crate::service::{Ctx, InputExt, OpResult, Service, ServiceModel};
@@ -34,20 +34,90 @@ pub struct Stream {
     pub records: Vec<(u64, Value)>,
 }
 
-pub type Snapshot = Vec<(String, BTreeMap<Pk, Item>)>;
+/// The items of one table before a change.
+pub struct Snapshot {
+    table: String,
+    items: BTreeMap<Pk, Item>,
+    /// The only keys that can change, or `None` when any key can.
+    keys: Option<Vec<Pk>>,
+}
 
-/// Copies the items of the tables whose stream would capture `operation`.
-pub fn snapshot(region: &Region, operation: &str, ttl: bool) -> Snapshot {
-    if !ttl && !WRITES.contains(&operation) {
+/// Copies the items `operation` can change in the tables with a stream: one
+/// item for a single-item write, and whole tables for the other writes.
+pub fn snapshot(region: &Region, operation: &str, input: &Value) -> Vec<Snapshot> {
+    if !WRITES.contains(&operation) {
         return Vec::new();
+    }
+    if let Some((t, pk)) = single_target(region, operation, input) {
+        if !streaming(t) {
+            return Vec::new();
+        }
+        let old = t.items.get(&pk).map(|i| (pk.clone(), i.clone()));
+        return vec![Snapshot {
+            table: t.name.clone(),
+            items: old.into_iter().collect(),
+            keys: Some(vec![pk]),
+        }];
     }
     region
         .tables
         .values()
-        .filter(|t| t.stream.as_ref().is_some_and(|(enabled, _, _)| *enabled))
-        .filter(|t| !ttl || t.ttl.is_some())
-        .map(|t| (t.name.clone(), t.items.clone()))
+        .filter(|t| streaming(t))
+        .map(|t| Snapshot {
+            table: t.name.clone(),
+            items: t.items.clone(),
+            keys: None,
+        })
         .collect()
+}
+
+/// Copies the items that TTL removes at `now` from the tables with a stream.
+pub fn expiring(region: &Region, now: f64) -> Vec<Snapshot> {
+    region
+        .tables
+        .values()
+        .filter(|t| streaming(t))
+        .filter_map(|t| {
+            let attr = t.ttl.as_ref()?;
+            let items: BTreeMap<Pk, Item> = t
+                .items
+                .iter()
+                .filter(|(_, item)| expired(item, attr, now))
+                .map(|(pk, item)| (pk.clone(), item.clone()))
+                .collect();
+            (!items.is_empty()).then(|| Snapshot {
+                table: t.name.clone(),
+                keys: Some(items.keys().cloned().collect()),
+                items,
+            })
+        })
+        .collect()
+}
+
+fn streaming(t: &Table) -> bool {
+    t.stream.as_ref().is_some_and(|(enabled, _, _)| *enabled)
+}
+
+/// The table and key a single-item write addresses, or `None` for another
+/// operation or an input that the operation rejects.
+fn single_target<'a>(
+    region: &'a Region,
+    operation: &str,
+    input: &Value,
+) -> Option<(&'a Table, Pk)> {
+    let member = match operation {
+        "PutItem" => "Item",
+        "UpdateItem" | "DeleteItem" => "Key",
+        _ => return None,
+    };
+    let t = region.table(input.str_field("TableName")?).ok()?;
+    let item = item_from_value(input.get(member)?).ok()?;
+    let pk = if member == "Item" {
+        t.pk_of_item(&item)
+    } else {
+        t.pk_of_key(&item)
+    };
+    Some((t, pk.ok()?))
 }
 
 /// Creates the stream of each table with an enabled specification and
@@ -85,8 +155,13 @@ pub fn sync(region: &mut Region, ctx: &Ctx<'_>) {
 }
 
 /// Appends INSERT / MODIFY / REMOVE records for the item changes since `before`.
-pub fn record(region: &mut Region, ctx: &mut Ctx<'_>, before: Snapshot, by_ttl: bool) {
-    for (name, old_items) in before {
+pub fn record(region: &mut Region, ctx: &mut Ctx<'_>, before: Vec<Snapshot>, by_ttl: bool) {
+    for Snapshot {
+        table: name,
+        items: old_items,
+        keys,
+    } in before
+    {
         let Some(t) = region.tables.get(&name) else {
             continue;
         };
@@ -94,7 +169,10 @@ pub fn record(region: &mut Region, ctx: &mut Ctx<'_>, before: Snapshot, by_ttl: 
             continue;
         };
         let arn = format!("{}/stream/{label}", table_arn(ctx, &name));
-        let mut keys: Vec<&Pk> = old_items.keys().chain(t.items.keys()).collect();
+        let mut keys: Vec<&Pk> = match &keys {
+            Some(keys) => keys.iter().collect(),
+            None => old_items.keys().chain(t.items.keys()).collect(),
+        };
         keys.sort();
         keys.dedup();
         let mut changes = Vec::new();

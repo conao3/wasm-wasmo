@@ -84,3 +84,57 @@ fn sqs_visibility_bounds_inflight_size_fifo_delay_and_pagination() {
     );
     assert_eq!(list["QueueUrls"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn list_queues_rejects_a_page_size_below_one() {
+    let mut m = Mock::new();
+    m.ok(
+        "sqs",
+        "AmazonSQS.CreateQueue",
+        json!({ "QueueName": "paged" }),
+    );
+    for max in [0, -5] {
+        let (status, body) = m.json("sqs", "AmazonSQS.ListQueues", json!({ "MaxResults": max }));
+        assert_eq!(status, 400, "{body}");
+        assert!(body.to_string().contains("InvalidParameterValue"), "{body}");
+    }
+}
+
+#[test]
+fn message_move_task_requires_an_existing_destination() {
+    let mut m = Mock::new();
+    let url = m.ok(
+        "sqs",
+        "AmazonSQS.CreateQueue",
+        json!({ "QueueName": "source" }),
+    )["QueueUrl"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    m.ok(
+        "sqs",
+        "AmazonSQS.SendMessage",
+        json!({ "QueueUrl": url, "MessageBody": "kept" }),
+    );
+    let source = "arn:aws:sqs:us-east-1:000000000000:source";
+    let (status, body) = m.json(
+        "sqs",
+        "AmazonSQS.StartMessageMoveTask",
+        json!({
+            "SourceArn": source,
+            "DestinationArn": "arn:aws:sqs:us-east-1:000000000000:missing"
+        }),
+    );
+    assert_eq!(status, 400, "{body}");
+    assert!(
+        body.to_string().contains("ResourceNotFoundException"),
+        "{body}"
+    );
+    let tasks = m.ok(
+        "sqs",
+        "AmazonSQS.ListMessageMoveTasks",
+        json!({ "SourceArn": source }),
+    );
+    assert_eq!(tasks["Results"], json!([]));
+    assert_eq!(m.receive(&url).len(), 1);
+}

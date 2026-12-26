@@ -23,6 +23,13 @@ const RESPONSE_OVERRIDES: &[(&str, &str)] = &[
     ("ResponseExpires", "Expires"),
 ];
 
+/// Lock attributes a copy takes from the request, never from the source.
+const LOCK_ATTRS: &[&str] = &[
+    "ObjectLockMode",
+    "ObjectLockRetainUntilDate",
+    "ObjectLockLegalHoldStatus",
+];
+
 pub fn body(input: &Value) -> Vec<u8> {
     input
         .get("Body")
@@ -392,6 +399,13 @@ fn require_lock(bucket: &Bucket) -> Result<(), AwsError> {
     }
 }
 
+fn check_lock_attrs(bucket: &Bucket, attrs: &Map<String, Value>) -> Result<(), AwsError> {
+    if attrs.contains_key("ObjectLockMode") || attrs.contains_key("ObjectLockLegalHoldStatus") {
+        require_lock(bucket)?;
+    }
+    Ok(())
+}
+
 pub(super) fn check_write_conditions(
     current: Option<&Object>,
     key: &str,
@@ -418,9 +432,7 @@ fn put_object(bucket: &mut Bucket, ctx: &mut Ctx<'_>, input: &Value) -> OpResult
     let checksum =
         verify_upload(input, &data)?.unwrap_or_else(|| Checksum::of(Algorithm::Crc64Nvme, &data));
     let attrs = attrs_from(input);
-    if attrs.contains_key("ObjectLockMode") || attrs.contains_key("ObjectLockLegalHoldStatus") {
-        require_lock(bucket)?;
-    }
+    check_lock_attrs(bucket, &attrs)?;
     let obj = Object {
         version_id: None,
         delete_marker: false,
@@ -544,15 +556,28 @@ fn copy_object(buckets: &mut Buckets, ctx: &mut Ctx<'_>, input: &Value) -> OpRes
         obj.metadata = input.obj_field("Metadata").cloned().unwrap_or_default();
         obj.attrs = attrs_from(input);
     } else {
+        obj.attrs.retain(|k, _| !LOCK_ATTRS.contains(&k.as_str()));
         for k in [
             "ServerSideEncryption",
             "SSEKMSKeyId",
             "BucketKeyEnabled",
             "WebsiteRedirectLocation",
-        ] {
+        ]
+        .iter()
+        .chain(LOCK_ATTRS)
+        .copied()
+        {
             if let Some(v) = input.get(k).filter(|v| !v.is_null()) {
                 obj.attrs.insert(k.into(), v.clone());
             }
+        }
+    }
+    check_lock_attrs(bucket_ref(buckets, input)?, &obj.attrs)?;
+    if !obj.parts.is_empty() {
+        obj.parts.clear();
+        obj.etag = format!("\"{}\"", md5_hex(&obj.body));
+        if let Some(c) = obj.checksum.as_mut().filter(|c| !c.full_object) {
+            *c = Checksum::of(c.algorithm, &obj.body);
         }
     }
     if input.str_field("TaggingDirective") == Some("REPLACE") {
@@ -681,7 +706,8 @@ fn attributes(bucket: &Bucket, input: &Value) -> OpResult {
         out.insert("Checksum".into(), Value::Object(cs));
     }
     if wanted.contains(&"ObjectParts") && !obj.parts.is_empty() {
-        let marker = input.i64_field("PartNumberMarker").unwrap_or(0).max(0) as usize;
+        let marker = input.i64_field("PartNumberMarker").unwrap_or(0).max(0);
+        let marker = usize::try_from(marker).unwrap_or(usize::MAX);
         let max = input.i64_field("MaxParts").unwrap_or(1000).clamp(0, 1000) as usize;
         let algorithm = obj.checksum.as_ref().map(|c| c.algorithm);
         let parts: Vec<Value> = obj
@@ -700,7 +726,7 @@ fn attributes(bucket: &Bucket, input: &Value) -> OpResult {
                 Value::Object(part)
             })
             .collect();
-        let next = marker + parts.len();
+        let next = marker.saturating_add(parts.len());
         out.insert(
             "ObjectParts".into(),
             json!({

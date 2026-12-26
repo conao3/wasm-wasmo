@@ -21,6 +21,7 @@ Individual `Makefile` targets:
 - `make test-dotnet`: runs `make wasm` and `cd dotnet && dotnet test -c Release`.
 - `make test-python`: runs `make wasm` and `cd python && python -m pytest`.
 - `make test-ruby`: runs `make wasm` and `cd ruby && bundle exec rake test`.
+- `make bench`: prints adapter latency medians for JavaScript, JVM, .NET, Python, and Ruby (`make bench-<language>` runs one). `make test` does not run them.
 - `make lint`: includes `scripts/check-actions.sh` (every action pinned to a commit and equal to `.github/workflows/actions.lock`) and `cargo deny check bans licenses sources` (`deny.toml`).
 - `make audit`: runs `cargo deny check advisories`, which downloads the RustSec database.
 - `make formal`: builds the Lean proofs in `formal/`. When you change `page_bounds`, `paginate_slice`, the `codec/time.rs` splitting, the CIDR masks in `services/pattern.rs`, or `waiters.rs`, update the matching file (see `formal/README.md`).

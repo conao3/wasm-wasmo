@@ -5,7 +5,7 @@ JS_DEPS := js/node_modules/.package-lock.json
 RUBY_DEPS := ruby/vendor/bundle/.installed
 DIST := dist
 
-.PHONY: all wasm test test-rust test-go test-js test-jvm test-dotnet test-python test-ruby dist dist-js dist-jvm dist-dotnet dist-python dist-ruby dist-go version check-version fmt lint audit formal
+.PHONY: all wasm test test-rust test-go test-js test-jvm test-dotnet test-python test-ruby bench bench-js bench-jvm bench-dotnet bench-python bench-ruby dist dist-js dist-jvm dist-dotnet dist-python dist-ruby dist-go version check-version fmt lint audit formal
 
 all: test
 
@@ -42,13 +42,30 @@ test-jvm: wasm
 	cd jvm && mvn -B -q verify
 
 test-dotnet: wasm
-	cd dotnet && dotnet test -c Release --logger "console;verbosity=detailed"
+	cd dotnet && dotnet test -c Release --filter "Category!=Bench" --logger "console;verbosity=detailed"
 
 test-python: wasm
 	cd python && python -m pytest
 
 test-ruby: wasm $(RUBY_DEPS)
 	cd ruby && bundle exec rake test
+
+bench: bench-js bench-jvm bench-dotnet bench-python bench-ruby
+
+bench-js: wasm $(JS_DEPS)
+	cd js && npm run build && npm run bench && npm run bench:bun
+
+bench-jvm: wasm
+	cd jvm && mvn -B -q test -Dtest=LatencyBench
+
+bench-dotnet: wasm
+	cd dotnet && dotnet test -c Release --filter "Category=Bench" --logger "console;verbosity=detailed"
+
+bench-python: wasm
+	cd python && python -m pytest tests/bench.py
+
+bench-ruby: wasm $(RUBY_DEPS)
+	cd ruby && bundle exec ruby -Ilib -Itest test/bench.rb
 
 formal:
 	cd formal && lake build --wfail

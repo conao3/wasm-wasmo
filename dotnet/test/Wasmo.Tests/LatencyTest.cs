@@ -7,6 +7,7 @@ using Xunit.Abstractions;
 
 namespace Wasmo.Tests;
 
+[Trait("Category", "Bench")]
 public class LatencyTest(ITestOutputHelper output)
 {
     private const int Warmup = 200;

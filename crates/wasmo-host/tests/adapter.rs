@@ -119,3 +119,47 @@ fn trap_poisons_only_the_current_store() {
     mock.reset().unwrap();
     assert!(mock.send(req).unwrap_err().as_trap_code().is_some());
 }
+
+#[test]
+fn part_number_markers_beyond_32_bits_end_the_listing() {
+    let mut mock = Mock::new(common::wasm()).unwrap();
+    let mut send = |req: Request| {
+        let res = mock.send(req).unwrap();
+        let body = String::from_utf8(res.body.clone()).unwrap();
+        assert_eq!(res.status, 200, "{body}");
+        (res, body)
+    };
+    send(Request::aws("s3", "PUT", "/markers"));
+    let (_, init) = send(Request::aws("s3", "POST", "/markers/key?uploads"));
+    let id = init
+        .split_once("<UploadId>")
+        .and_then(|(_, rest)| rest.split_once("</UploadId>"))
+        .unwrap()
+        .0;
+    let mut manifest = String::new();
+    for (n, body) in [(1, vec![b'a'; 5 * 1024 * 1024]), (2, b"tail".to_vec())] {
+        let path = format!("/markers/key?partNumber={n}&uploadId={id}");
+        let (res, _) = send(Request::aws("s3", "PUT", &path).body(body));
+        let etag = res.header("ETag").unwrap();
+        manifest += &format!("<Part><PartNumber>{n}</PartNumber><ETag>{etag}</ETag></Part>");
+    }
+    for marker in [4_294_967_295u64, 4_294_967_296, 4_294_967_297] {
+        let path = format!("/markers/key?uploadId={id}&part-number-marker={marker}");
+        let (_, body) = send(Request::aws("s3", "GET", &path));
+        assert!(!body.contains("<Part>"), "{marker}: {body}");
+    }
+    send(
+        Request::aws("s3", "POST", format!("/markers/key?uploadId={id}")).body(format!(
+            "<CompleteMultipartUpload>{manifest}</CompleteMultipartUpload>"
+        )),
+    );
+    let attributes = Request::aws("s3", "GET", "/markers/key?attributes")
+        .header("x-amz-object-attributes", "ObjectParts");
+    for (marker, count) in [("1", 1), ("4294967296", 0), ("4294967297", 0)] {
+        let req = attributes
+            .clone()
+            .header("x-amz-part-number-marker", marker);
+        let (_, body) = send(req);
+        assert_eq!(body.matches("<Part>").count(), count, "{marker}: {body}");
+    }
+}

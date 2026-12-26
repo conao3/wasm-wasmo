@@ -1,3 +1,5 @@
+use std::ops::Bound;
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
@@ -324,9 +326,13 @@ fn list_parts(buckets: &Buckets, ctx: &Ctx<'_>, input: &Value) -> OpResult {
         .get(id)
         .filter(|u| u.key == key)
         .ok_or_else(|| no_such_upload(id))?;
-    let marker = input.i64_field("PartNumberMarker").unwrap_or(0).max(0) as u32;
+    let marker = input.i64_field("PartNumberMarker").unwrap_or(0).max(0);
+    let marker = u32::try_from(marker).unwrap_or(u32::MAX);
     let max = max_keys(input, "MaxParts");
-    let mut remaining = upload.parts.range(marker + 1..).peekable();
+    let mut remaining = upload
+        .parts
+        .range((Bound::Excluded(marker), Bound::Unbounded))
+        .peekable();
     let mut parts = Vec::new();
     let mut next = None;
     while parts.len() < max {
