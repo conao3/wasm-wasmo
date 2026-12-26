@@ -43,6 +43,7 @@
                 ./Cargo.lock
                 ./Cargo.toml
                 ./crates
+                ./parity
                 ./rustfmt.toml
                 ./vendor
               ];
@@ -82,6 +83,7 @@
               crateArgs
               // {
                 pname = "wasmo-rust-checks";
+                WASMO_WASM = "${wasmo-wasm}/lib/wasmo.wasm";
                 buildPhase = ''
                   runHook preBuild
                   cargo fmt --all -- --check

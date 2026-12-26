@@ -1,0 +1,58 @@
+[
+  {
+    "name": "DynamoDB lists an empty account",
+    "request": {
+      "service": "dynamodb", "method": "POST", "path": "/",
+      "headers": {"Content-Type": "application/x-amz-json-1.0", "X-Amz-Target": "DynamoDB_20120810.ListTables"},
+      "json": {}
+    },
+    "expect": {"status": 200, "fields": {"/TableNames": []}}
+  },
+  {
+    "name": "DynamoDB rejects a missing table",
+    "request": {
+      "service": "dynamodb", "method": "POST", "path": "/",
+      "headers": {"Content-Type": "application/x-amz-json-1.0", "X-Amz-Target": "DynamoDB_20120810.DescribeTable"},
+      "json": {"TableName": "missing"}
+    },
+    "expect": {"status": 400, "fields": {"/__type": "ResourceNotFoundException"}}
+  },
+  {
+    "name": "STS reports the default account",
+    "request": {
+      "service": "sts", "method": "POST", "path": "/",
+      "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+      "body": "Action=GetCallerIdentity&Version=2011-06-15"
+    },
+    "expect": {"status": 200, "contains": "<Account>000000000000</Account>"}
+  },
+  {
+    "name": "STS rejects an unknown action",
+    "request": {
+      "service": "sts", "method": "POST", "path": "/",
+      "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+      "body": "Action=Nope&Version=2011-06-15"
+    },
+    "expect": {"status": 400, "contains": "<Code>InvalidAction</Code>"}
+  },
+  {
+    "name": "S3 creates a bucket",
+    "request": {"service": "s3", "method": "PUT", "path": "/parity-bucket"},
+    "expect": {"status": 200}
+  },
+  {
+    "name": "S3 stores an object",
+    "request": {"service": "s3", "method": "PUT", "path": "/parity-bucket/a%20key", "headers": {"Content-Type": "text/plain"}, "body": "hello"},
+    "expect": {"status": 200}
+  },
+  {
+    "name": "S3 reads the stored object",
+    "request": {"service": "s3", "method": "GET", "path": "/parity-bucket/a%20key"},
+    "expect": {"status": 200, "headers": {"Content-Type": "text/plain"}, "body": "hello"}
+  },
+  {
+    "name": "S3 distinguishes missing keys",
+    "request": {"service": "s3", "method": "GET", "path": "/parity-bucket/missing"},
+    "expect": {"status": 404, "contains": "<Code>NoSuchKey</Code>"}
+  }
+]

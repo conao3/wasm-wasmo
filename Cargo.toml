@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/wasmo-core", "crates/wasmo-wasm"]
+members = ["crates/wasmo-core", "crates/wasmo-wasm", "crates/wasmo-host"]
 
 [workspace.package]
 version = "0.1.3"
@@ -34,3 +34,7 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Keep full-module interpreter tests fast in debug builds.
+[profile.dev.package.wasmi]
+opt-level = 2

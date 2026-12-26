@@ -560,6 +560,8 @@ wasmtime-rb publishes precompiled native gems for Ruby 3.3+ on x86_64/aarch64 Li
 | --- | --- |
 | `crates/wasmo-core` | Router, protocol codecs, services, state. Plain Rust, tested natively with `cargo test` |
 | `crates/wasmo-wasm` | The WebAssembly ABI around `wasmo-core` |
+| [`crates/wasmo-host`](parity/README.md) | Native Rust adapter built on Wasmi |
+| [`parity/`](parity/README.md) | Shared AWS request and response fixtures for Wasm and HTTP |
 | `go/` | Go adapter (`github.com/conao3/wasm-wasmo/go`) built on wazero |
 | `js/` | JavaScript / TypeScript adapter (`@conao3/wasmo`) for the AWS SDK for JavaScript v3 |
 | `python/` | Python adapter (`wasmo` on PyPI) for boto3, built on wasmtime |

@@ -9,6 +9,7 @@ current() {
   echo "Cargo.toml $(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
   echo "Cargo.lock $(sed -n '/^name = "wasmo-core"$/{n;s/^version = "\(.*\)"/\1/p}' Cargo.lock)"
   echo "Cargo.lock $(sed -n '/^name = "wasmo-wasm"$/{n;s/^version = "\(.*\)"/\1/p}' Cargo.lock)"
+  echo "Cargo.lock $(sed -n '/^name = "wasmo-host"$/{n;s/^version = "\(.*\)"/\1/p}' Cargo.lock)"
   echo "js/package.json $(jq -r .version js/package.json)"
   echo "js/package-lock.json $(jq -r .version js/package-lock.json)"
   echo "js/package-lock.json $(jq -r '.packages[""].version' js/package-lock.json)"
@@ -27,7 +28,7 @@ case "${1:-}" in
     ;;
   set)
     sed -i '/^\[workspace.package\]/,/^\[/s/^version = ".*"/version = "'"$version"'"/' Cargo.toml
-    sed -i '/^name = "wasmo-\(core\|wasm\)"$/{n;s/^version = ".*"/version = "'"$version"'"/}' Cargo.lock
+    sed -i '/^name = "wasmo-\(core\|wasm\|host\)"$/{n;s/^version = ".*"/version = "'"$version"'"/}' Cargo.lock
     (cd js && npm version "$version" --no-git-tag-version --allow-same-version > /dev/null)
     sed -i 's|^  <version>.*</version>$|  <version>'"$version"'</version>|' jvm/pom.xml
     sed -i 's|^\( *\)<Version>.*</Version>$|\1<Version>'"$version"'</Version>|' dotnet/src/Wasmo/Wasmo.csproj

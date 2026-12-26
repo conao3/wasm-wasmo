@@ -1,0 +1,22 @@
+[package]
+name = "wasmo-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+getrandom = "0.4"
+serde.workspace = true
+serde_json.workspace = true
+wasmi = { version = "2", default-features = false, features = ["std", "validate", "auto-dispatch"] }
+
+[dev-dependencies]
+wat = "1"
+ureq = { version = "3", default-features = false }
+
+[[example]]
+name = "parity"
+path = "../../parity/main.rs"
+test = true
