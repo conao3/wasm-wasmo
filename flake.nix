@@ -24,7 +24,20 @@
         let
           pkgs = import nixpkgs {
             inherit system;
-            overlays = [ inputs.rust-overlay.overlays.default ];
+            overlays = [
+              inputs.rust-overlay.overlays.default
+              # nixpkgs-unstable before the cargo 1.100 build layout fix for
+              # wasmtime (NixOS/nixpkgs#607985).
+              (final: prev: {
+                wasmtime = prev.wasmtime.overrideAttrs (old: {
+                  postInstall =
+                    builtins.replaceStrings
+                      [ "wasmtime-c-api-impl-*/out/include" ]
+                      [ "wasmtime-c-api-impl/*/out/include" ]
+                      old.postInstall;
+                });
+              })
+            ];
           };
           inherit (pkgs) lib;
 
