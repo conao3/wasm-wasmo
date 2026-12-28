@@ -57,28 +57,6 @@ fn request_target(url: &str) -> (&str, &str) {
     (if path.is_empty() { "/" } else { path }, query)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::request_target;
-
-    #[test]
-    fn preserves_root_query_and_escaped_path() {
-        for (url, expected) in [
-            ("http://wasmo.local", ("/", "")),
-            ("http://wasmo.local?key=a/b", ("/", "key=a/b")),
-            ("http://wasmo.local?uploads#ignored", ("/", "uploads")),
-            ("?key=value", ("/", "key=value")),
-            ("/bucket//a%2Fb?x=%23#ignored", ("/bucket//a%2Fb", "x=%23")),
-            (
-                "/bucket/https://a?key=value",
-                ("/bucket/https://a", "key=value"),
-            ),
-        ] {
-            assert_eq!(request_target(url), expected, "{url}");
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum ResponseMeta<'a> {
@@ -136,5 +114,27 @@ impl Response {
         out.extend_from_slice(&meta);
         out.extend_from_slice(&self.body);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::request_target;
+
+    #[test]
+    fn preserves_root_query_and_escaped_path() {
+        for (url, expected) in [
+            ("http://wasmo.local", ("/", "")),
+            ("http://wasmo.local?key=a/b", ("/", "key=a/b")),
+            ("http://wasmo.local?uploads#ignored", ("/", "uploads")),
+            ("?key=value", ("/", "key=value")),
+            ("/bucket//a%2Fb?x=%23#ignored", ("/bucket//a%2Fb", "x=%23")),
+            (
+                "/bucket/https://a?key=value",
+                ("/bucket/https://a", "key=value"),
+            ),
+        ] {
+            assert_eq!(request_target(url), expected, "{url}");
+        }
     }
 }
