@@ -82,7 +82,7 @@ When a fix makes a previously gapped case pass, delete that ID from `*-gaps.txt`
 
 ## Versioning and Generated Artifacts
 
-- `VERSION` is the single version file. Always update package manifests via `scripts/version.sh set` (`make version`) and verify with `scripts/version.sh check` (`Cargo.toml`, `Cargo.lock`, `js/package.json`, `js/package-lock.json`, `jvm/pom.xml`, `dotnet/src/Wasmo/Wasmo.csproj`, `python/pyproject.toml`, `python/uv.lock`, `ruby/wasmo.gemspec`, `ruby/Gemfile.lock`, and the Maven `<version>` snippet in `README.md`).
+- `VERSION` is the single version file. Always update package manifests via `scripts/version.sh set` (`make version`) and verify with `scripts/version.sh check` (`Cargo.toml`, `Cargo.lock`, `js/package.json`, `js/package-lock.json`, `jvm/pom.xml`, `dotnet/src/Wasmo/Wasmo.csproj`, `python/pyproject.toml`, `python/uv.lock`, `ruby/wasmo.gemspec`, `ruby/Gemfile.lock`, and the Maven coordinate in `README.md`).
 - **Never commit `wasmo.wasm` or `dist/`**: all `*/wasmo.wasm` paths are gitignored build outputs (`scripts/go-release.sh` embeds `go/wasmo.wasm` exclusively on detached `go/v<VERSION>` release commits).
 - **Package names**: every package is named `wasmo` in lowercase, except the NuGet package and .NET namespace `Wasmo`, which follow the PascalCase convention of .NET.
 - **Actions**: write `uses: owner/repo@<commit> # vX.Y.Z`. After changing one, run `gh actions-lock` to regenerate `.github/workflows/actions.lock`, then `scripts/check-actions.sh`.

@@ -19,7 +19,7 @@ current() {
   echo "python/uv.lock $(sed -n '/^name = "wasmo"$/{n;s/^version = "\(.*\)"/\1/p}' python/uv.lock)"
   echo "ruby/wasmo.gemspec $(sed -n 's/^  spec.version = "\(.*\)"$/\1/p' ruby/wasmo.gemspec)"
   echo "ruby/Gemfile.lock $(sed -n 's/^    wasmo (\(.*\))$/\1/p' ruby/Gemfile.lock)"
-  echo "README.md $(sed -n 's|.*<artifactId>wasmo</artifactId><version>\([^<]*\)</version>.*|\1|p' README.md)"
+  echo "README.md $(sed -n 's|.*io\.github\.conao3:wasmo:\([0-9][0-9A-Za-z.-]*\).*|\1|p' README.md)"
 }
 
 case "${1:-}" in
@@ -36,7 +36,7 @@ case "${1:-}" in
     sed -i '/^name = "wasmo"$/{n;s/^version = ".*"/version = "'"$version"'"/}' python/uv.lock
     sed -i 's/^  spec.version = ".*"$/  spec.version = "'"$version"'"/' ruby/wasmo.gemspec
     sed -i 's/^    wasmo (.*)$/    wasmo ('"$version"')/' ruby/Gemfile.lock
-    sed -i 's|\(<artifactId>wasmo</artifactId><version>\)[^<]*\(</version>\)|\1'"$version"'\2|' README.md
+    sed -i 's|io\.github\.conao3:wasmo:[0-9][0-9A-Za-z.-]*|io.github.conao3:wasmo:'"$version"'|' README.md
     exec scripts/version.sh check
     ;;
   check)
