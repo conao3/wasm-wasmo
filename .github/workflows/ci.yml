@@ -129,7 +129,7 @@ jobs:
           uv run --project python --python 3.10 --locked make test-python
 
       - if: matrix.adapter == 'ruby'
-        uses: ruby/setup-ruby@v1.349.0
+        uses: ruby/setup-ruby@v1.353.0
         with:
           working-directory: ruby
           ruby-version: "3.3"

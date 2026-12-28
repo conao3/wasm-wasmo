@@ -16,7 +16,7 @@ workflows:
         - 'cachix/install-nix-action@v32.1.1'
         - 'nix-community/cache-nix-action@v7.0.2'
         - 'oven-sh/setup-bun@v2.2.0'
-        - 'ruby/setup-ruby@v1.349.0'
+        - 'ruby/setup-ruby@v1.353.0'
     '.github/workflows/ci.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'
@@ -30,7 +30,7 @@ workflows:
         - 'cachix/install-nix-action@v32.1.1'
         - 'nix-community/cache-nix-action@v7.0.2'
         - 'oven-sh/setup-bun@v2.2.0'
-        - 'ruby/setup-ruby@v1.349.0'
+        - 'ruby/setup-ruby@v1.353.0'
     '.github/workflows/release.yml':
         - 'actions/attest-build-provenance@v4.2.2'
         - 'actions/checkout@v7.0.1'
@@ -43,7 +43,7 @@ workflows:
         - 'nix-community/cache-nix-action@v7.0.2'
         - 'nuget/login@v1.2.0'
         - 'pypa/gh-action-pypi-publish@v1.14.3'
-        - 'ruby/setup-ruby@v1.349.0'
+        - 'ruby/setup-ruby@v1.353.0'
         - 'rubygems/configure-rubygems-credentials@v2.2.0'
 dependencies:
     'actions/attest-build-provenance@v4.2.2':
@@ -135,9 +135,9 @@ dependencies:
         repo_id: 178055147
         uses:
             - 'actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405'
-    'ruby/setup-ruby@v1.349.0':
-        ref: 'v1.349.0'
-        commit: 'sha1-d04e0ade5751d863a3a446549819cebffb0a6973'
+    'ruby/setup-ruby@v1.353.0':
+        ref: 'v1.353.0'
+        commit: 'sha1-34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b'
         owner_id: 210414
         repo_id: 231208785
     'rubygems/configure-rubygems-credentials@v2.2.0':
